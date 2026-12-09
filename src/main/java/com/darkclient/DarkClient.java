@@ -6,6 +6,7 @@ import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.OptionalDouble;
+import java.util.Random;
 import java.util.Set;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
@@ -15,67 +16,73 @@ import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
 import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderContext;
 import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderEvents;
-import net.minecraft.class_10799;
-import net.minecraft.class_1293;
-import net.minecraft.class_1294;
-import net.minecraft.class_1297;
-import net.minecraft.class_1657;
-import net.minecraft.class_1921;
-import net.minecraft.class_1921.class_4688;
-import net.minecraft.class_2246;
-import net.minecraft.class_2248;
-import net.minecraft.class_238;
-import net.minecraft.class_243;
-import net.minecraft.class_2561;
-import net.minecraft.class_2586;
-import net.minecraft.class_2595;
-import net.minecraft.class_2601;
-import net.minecraft.class_2611;
-import net.minecraft.class_2614;
-import net.minecraft.class_2627;
-import net.minecraft.class_2646;
-import net.minecraft.class_2806;
-import net.minecraft.class_2818;
-import net.minecraft.class_304;
-import net.minecraft.class_310;
-import net.minecraft.class_327;
-import net.minecraft.class_332;
-import net.minecraft.class_3675;
-import net.minecraft.class_3719;
-import net.minecraft.class_3866;
-import net.minecraft.class_437;
-import net.minecraft.class_4587;
-import net.minecraft.class_4588;
-import net.minecraft.class_4597;
-import net.minecraft.class_4668;
-import net.minecraft.class_9779;
-import net.minecraft.class_9974;
+import net.minecraft.block.Block;
+import net.minecraft.block.Blocks;
+import net.minecraft.block.entity.BarrelBlockEntity;
+import net.minecraft.block.entity.BlockEntity;
+import net.minecraft.block.entity.BrewingStandBlockEntity;
+import net.minecraft.block.entity.ChestBlockEntity;
+import net.minecraft.block.entity.EnderChestBlockEntity;
+import net.minecraft.block.entity.FurnaceBlockEntity;
+import net.minecraft.block.entity.HopperBlockEntity;
+import net.minecraft.block.entity.ShulkerBoxBlockEntity;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.font.TextRenderer;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.option.KeyBinding;
+import net.minecraft.client.render.RenderLayer;
+import net.minecraft.client.render.RenderPhase;
+import net.minecraft.client.render.RenderTickCounter;
+import net.minecraft.client.render.VertexConsumer;
+import net.minecraft.client.render.VertexConsumerProvider;
+import net.minecraft.client.render.VertexRendering;
+import net.minecraft.client.util.InputUtil;
+import net.minecraft.client.util.math.MatrixStack;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.effect.StatusEffectInstance;
+import net.minecraft.entity.effect.StatusEffects;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.text.Text;
+import net.minecraft.util.math.Box;
+import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.chunk.Chunk;
+import net.minecraft.world.chunk.ChunkStatus;
+import net.minecraft.world.chunk.WorldChunk;
+import org.lwjgl.glfw.GLFW;
 
-public class DarkClient
-implements ClientModInitializer {
+public class DarkClient implements ClientModInitializer {
     public static final String NAME = "DarkClient";
-    private static class_304 guiKey;
+    private static KeyBinding guiKey;
     private static boolean openGui;
 
+    @Override
     public void onInitializeClient() {
         Modules.init();
-        guiKey = KeyBindingHelper.registerKeyBinding((class_304)new class_304("key.darkclient.gui", class_3675.class_307.field_1668, 344, "category.darkclient"));
-        ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) -> dispatcher.register((LiteralArgumentBuilder)ClientCommandManager.literal((String)"dc").executes(ctx -> {
-            openGui = true;
-            return 1;
-        })));
+        guiKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                "key.darkclient.gui",
+                InputUtil.Type.KEYSYM,
+                GLFW.GLFW_KEY_RIGHT_SHIFT,
+                "category.darkclient"
+        ));
+        ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
+                dispatcher.register((LiteralArgumentBuilder) ClientCommandManager.literal("dc").executes(ctx -> {
+                    openGui = true;
+                    return 1;
+                }))
+        );
         ClientTickEvents.END_CLIENT_TICK.register(mc -> {
             boolean pressed = false;
-            while (guiKey.method_1436()) {
+            while (guiKey.wasPressed()) {
                 pressed = true;
             }
-            if ((pressed || openGui) && mc.field_1755 == null) {
-                mc.method_1507((class_437)new ClickGui());
+            if ((pressed || openGui) && mc.currentScreen == null) {
+                mc.setScreen(new ClickGui());
             }
-            if (openGui && mc.field_1755 != null) {
+            if (openGui && mc.currentScreen != null) {
                 openGui = false;
             }
-            if (mc.field_1724 != null && mc.field_1687 != null) {
+            if (mc.player != null && mc.world != null) {
                 Modules.tick();
             }
         });
@@ -84,7 +91,7 @@ implements ClientModInitializer {
     }
 
     public static class Modules {
-        public static final List<Module> list = new ArrayList<Module>();
+        public static final List<Module> list = new ArrayList<>();
 
         public static void init() {
             list.add(new StorageEsp());
@@ -104,14 +111,13 @@ implements ClientModInitializer {
         public static <T extends Module> T get(Class<T> c) {
             for (Module m : list) {
                 if (!c.isInstance(m)) continue;
-                return (T)m;
+                return (T) m;
             }
             return null;
         }
     }
 
-    public static class ClickGui
-    extends class_437 {
+    public static class ClickGui extends Screen {
         private static final int W = 190;
         private static final int ROW_H = 26;
         private static final int HEAD_H = 34;
@@ -122,124 +128,136 @@ implements ClientModInitializer {
         private double dy;
 
         public ClickGui() {
-            super((class_2561)class_2561.method_43470((String)DarkClient.NAME));
+            super(Text.literal(DarkClient.NAME));
         }
 
-        public void method_25394(class_332 g, int mx, int my, float delta) {
-            // Full black background
-            g.method_25294(0, 0, this.field_22789, this.field_22790, 0xFF000000);
-            // Draw random stars
-            java.util.Random rand = new java.util.Random(42);
+        @Override
+        public void render(DrawContext g, int mx, int my, float delta) {
+            g.fill(0, 0, this.width, this.height, 0xFF000000);
+            Random rand = new Random(42);
             for (int i = 0; i < 80; i++) {
-                int sx = rand.nextInt(this.field_22789);
-                int sy = rand.nextInt(this.field_22790);
+                int sx = rand.nextInt(Math.max(1, this.width));
+                int sy = rand.nextInt(Math.max(1, this.height));
                 int size = rand.nextBoolean() ? 1 : 2;
-                g.method_25294(sx, sy, sx + size, sy + size, 0xFFFFFFFF);
+                g.fill(sx, sy, sx + size, sy + size, 0xFFFFFFFF);
             }
-            int h = 34 + 26 * Modules.list.size() + 6;
-            g.method_25294(this.x - 1, this.y - 1, this.x + 190 + 1, this.y + h + 1, -2501437);
-            g.method_25294(this.x, this.y, this.x + 190, this.y + h, 0xCC0A0A0A);
-            g.method_25294(this.x, this.y, this.x + 190, this.y + 34, 0xFF1A0000);
-            g.method_25294(this.x, this.y + 34, this.x + 190, this.y + 34 + 1, -2501437);
+            int h = HEAD_H + ROW_H * Modules.list.size() + 6;
+            g.fill(this.x - 1, this.y - 1, this.x + W + 1, this.y + h + 1, Theme.BONE);
+            g.fill(this.x, this.y, this.x + W, this.y + h, Theme.BG);
+            g.fill(this.x, this.y, this.x + W, this.y + HEAD_H, Theme.HEADER);
+            g.fill(this.x, this.y + HEAD_H, this.x + W, this.y + HEAD_H + 1, Theme.BONE);
             Skull.draw(g, this.x + 4, this.y + 4, 3);
-            g.method_25303(this.field_22793, DarkClient.NAME.toUpperCase(), this.x + 34, this.y + 9, -2501437);
-            g.method_25303(this.field_22793, "bones & shadows", this.x + 34, this.y + 20, -9474973);
-            int ry = this.y + 34 + 4;
+            g.drawText(this.textRenderer, DarkClient.NAME.toUpperCase(), this.x + 34, this.y + 9, Theme.BONE, false);
+            g.drawText(this.textRenderer, "bones & shadows", this.x + 34, this.y + 20, Theme.MUTED, false);
+            int ry = this.y + HEAD_H + 4;
             String hover = null;
             for (Module m : Modules.list) {
-                boolean over = mx >= this.x && mx <= this.x + 190 && my >= ry && my < ry + 26;
-                g.method_25294(this.x + 3, ry, this.x + 190 - 3, ry + 26 - 2, m.enabled ? 0xFF3A0000 : 0xFF111111);
+                boolean over = mx >= this.x && mx <= this.x + W && my >= ry && my < ry + ROW_H;
+                g.fill(this.x + 3, ry, this.x + W - 3, ry + ROW_H - 2, m.enabled ? Theme.ROW_ON : Theme.ROW);
                 if (m.enabled) {
-                    g.method_25294(this.x + 3, ry, this.x + 6, ry + 26 - 2, -2501437);
+                    g.fill(this.x + 3, ry, this.x + 6, ry + ROW_H - 2, Theme.BONE);
                 } else if (over) {
-                    g.method_25294(this.x + 3, ry, this.x + 5, ry + 26 - 2, -3139544);
+                    g.fill(this.x + 3, ry, this.x + 5, ry + ROW_H - 2, Theme.ACCENT);
                 }
-                g.method_25303(this.field_22793, m.name, this.x + 14, ry + 8, m.enabled ? -1646128 : -9474973);
-                g.method_25303(this.field_22793, m.enabled ? "ON" : "OFF", this.x + 190 - 30, ry + 8, m.enabled ? -3139544 : -9474973);
+                g.drawText(this.textRenderer, m.name, this.x + 14, ry + 8, m.enabled ? Theme.TEXT : Theme.MUTED, false);
+                g.drawText(this.textRenderer, m.enabled ? "ON" : "OFF", this.x + W - 30, ry + 8, m.enabled ? Theme.ACCENT : Theme.MUTED, false);
                 if (over) {
                     hover = m.description;
                 }
-                ry += 26;
+                ry += ROW_H;
             }
             if (hover != null) {
-                int tw = this.field_22793.method_1727(hover);
-                g.method_25294(mx + 6, my + 6, mx + tw + 16, my + 20, 0xCC0A0A0A);
-                g.method_25303(this.field_22793, hover, mx + 11, my + 9, -1646128);
+                int tw = this.textRenderer.getWidth(hover);
+                g.fill(mx + 6, my + 6, mx + tw + 16, my + 20, Theme.BG);
+                g.drawText(this.textRenderer, hover, mx + 11, my + 9, Theme.TEXT, false);
             }
         }
 
-        public boolean method_25402(double mx, double my, int button) {
-            if (mx >= (double)this.x && mx <= (double)(this.x + 190) && my >= (double)this.y && my <= (double)(this.y + 34)) {
+        @Override
+        public boolean mouseClicked(double mx, double my, int button) {
+            if (mx >= this.x && mx <= this.x + W && my >= this.y && my <= this.y + HEAD_H) {
                 this.dragging = true;
-                this.dx = mx - (double)this.x;
-                this.dy = my - (double)this.y;
+                this.dx = mx - this.x;
+                this.dy = my - this.y;
                 return true;
             }
-            int ry = this.y + 34 + 4;
+            int ry = this.y + HEAD_H + 4;
             for (Module m : Modules.list) {
-                if (mx >= (double)this.x && mx <= (double)(this.x + 190) && my >= (double)ry && my < (double)(ry + 26)) {
+                if (mx >= this.x && mx <= this.x + W && my >= ry && my < ry + ROW_H) {
                     m.toggle();
                     return true;
                 }
-                ry += 26;
+                ry += ROW_H;
             }
-            return super.method_25402(mx, my, button);
+            return super.mouseClicked(mx, my, button);
         }
 
-        public boolean method_25403(double mx, double my, int b, double ddx, double ddy) {
+        @Override
+        public boolean mouseDragged(double mx, double my, int b, double ddx, double ddy) {
             if (this.dragging) {
-                this.x = (int)(mx - this.dx);
-                this.y = (int)(my - this.dy);
+                this.x = (int) (mx - this.dx);
+                this.y = (int) (my - this.dy);
                 return true;
             }
-            return super.method_25403(mx, my, b, ddx, ddy);
+            return super.mouseDragged(mx, my, b, ddx, ddy);
         }
 
-        public boolean method_25406(double mx, double my, int b) {
+        @Override
+        public boolean mouseReleased(double mx, double my, int b) {
             this.dragging = false;
-            return super.method_25406(mx, my, b);
+            return super.mouseReleased(mx, my, b);
         }
 
-        public boolean method_25421() {
+        @Override
+        public boolean shouldPause() {
             return false;
         }
     }
 
     public static class Hud {
-        public static void render(class_332 g, class_9779 tick) {
-            class_310 mc = class_310.method_1551();
-            if (mc.field_1724 == null || mc.field_1690.field_1842) {
+        public static void render(DrawContext g, RenderTickCounter tick) {
+            MinecraftClient mc = MinecraftClient.getInstance();
+            if (mc.player == null || mc.options.hudHidden) {
                 return;
             }
-            class_327 tr = mc.field_1772;
-            String title = "DarkClient  " + mc.method_47599() + " fps";
-            int tw = tr.method_1727(title);
-            g.method_25294(4, 4, 30 + tw + 8, 24, -871954680);
-            g.method_25294(4, 23, 30 + tw + 8, 24, -2501437);
+            TextRenderer tr = mc.textRenderer;
+            String title = "DarkClient  " + mc.getCurrentFps() + " fps";
+            int tw = tr.getWidth(title);
+            g.fill(4, 4, 30 + tw + 8, 24, 0xCC0A0A0A);
+            g.fill(4, 23, 30 + tw + 8, 24, Theme.BONE);
             Skull.draw(g, 8, 8, 2);
-            g.method_25303(tr, title, 30, 11, -1646128);
+            g.drawText(tr, title, 30, 11, Theme.TEXT, false);
             int y = 4;
-            int sw = mc.method_22683().method_4486();
+            int sw = mc.getWindow().getScaledWidth();
             for (Module m : Modules.list) {
                 if (!m.enabled) continue;
-                int w = tr.method_1727(m.name);
-                g.method_25294(sw - w - 12, y, sw - 2, y + 12, -871954680);
-                g.method_25294(sw - 4, y, sw - 2, y + 12, -2501437);
-                g.method_25303(tr, m.name, sw - w - 8, y + 2, -1646128);
+                int w = tr.getWidth(m.name);
+                g.fill(sw - w - 12, y, sw - 2, y + 12, 0xCC0A0A0A);
+                g.fill(sw - 4, y, sw - 2, y + 12, Theme.BONE);
+                g.drawText(tr, m.name, sw - w - 8, y + 2, Theme.TEXT, false);
                 y += 13;
             }
         }
     }
 
     public static class Skull {
-        private static final String[] PIXELS = new String[]{"..XXXX..", ".XXXXXX.", "XXXXXXXX", "XooXXooX", "XooXXooX", "XXXXXXXX", ".X.XX.X.", "..XXXX.."};
+        private static final String[] PIXELS = new String[]{
+                "..XXXX..",
+                ".XXXXXX.",
+                "XXXXXXXX",
+                "XooXXooX",
+                "XooXXooX",
+                "XXXXXXXX",
+                ".X.XX.X.",
+                "..XXXX.."
+        };
 
-        public static void draw(class_332 g, int x, int y, int s) {
+        public static void draw(DrawContext g, int x, int y, int s) {
             for (int r = 0; r < PIXELS.length; ++r) {
                 for (int c = 0; c < PIXELS[r].length(); ++c) {
                     char ch = PIXELS[r].charAt(c);
                     if (ch == '.') continue;
-                    g.method_25294(x + c * s, y + r * s, x + (c + 1) * s, y + (r + 1) * s, ch == 'o' ? -3139544 : -2501437);
+                    g.fill(x + c * s, y + r * s, x + (c + 1) * s, y + (r + 1) * s, ch == 'o' ? Theme.ACCENT : Theme.BONE);
                 }
             }
         }
@@ -250,19 +268,32 @@ implements ClientModInitializer {
         public static final int HEADER = 0xFF1A0000;
         public static final int ROW = 0xFF111111;
         public static final int ROW_ON = 0xFF3A0000;
-        public static final int BONE = -2501437;
-        public static final int ACCENT = -3139544;
-        public static final int TEXT = -1646128;
-        public static final int MUTED = -9474973;
+        public static final int BONE = 0xFFD9D4D3;
+        public static final int ACCENT = 0xFFCFF848;
+        public static final int TEXT = 0xFFE6E2E0;
+        public static final int MUTED = 0xFF6F7073;
     }
 
     public static class Render {
-        private static final RenderPipeline PIPE = RenderPipeline.builder((RenderPipeline.Snippet[])new RenderPipeline.Snippet[]{class_10799.field_56859}).withLocation("darkclient/lines").withDepthTestFunction(DepthTestFunction.NO_DEPTH_TEST).build();
-        private static final class_1921 LAYER = class_1921.method_24049((String)"darkclient_lines", (int)1536, (boolean)false, (boolean)false, (RenderPipeline)PIPE, (class_4688)class_4688.method_23598().method_23609(new class_4668.class_4677(OptionalDouble.of(2.0))).method_23617(false));
+        private static final RenderPipeline PIPE = RenderPipeline.builder()
+                .withLocation("darkclient/lines")
+                .withDepthTestFunction(DepthTestFunction.NO_DEPTH_TEST)
+                .build();
+        private static final RenderLayer LAYER = RenderLayer.of(
+                "darkclient_lines",
+                1536,
+                false,
+                false,
+                PIPE,
+                RenderLayer.MultiPhaseParameters.builder()
+                        .lineWidth(new RenderPhase.LineWidth(OptionalDouble.of(2.0)))
+                        .layering(RenderPhase.VIEW_OFFSET_Z_LAYERING)
+                        .build(false)
+        );
 
         public static void onWorldRender(WorldRenderContext ctx) {
-            class_310 mc = class_310.method_1551();
-            if (mc.field_1687 == null || mc.field_1724 == null) {
+            MinecraftClient mc = MinecraftClient.getInstance();
+            if (mc.world == null || mc.player == null) {
                 return;
             }
             StorageEsp storage = Modules.get(StorageEsp.class);
@@ -271,79 +302,86 @@ implements ClientModInitializer {
             if (!(storage.enabled || esp.enabled || tracers.enabled)) {
                 return;
             }
-            class_4587 m = ctx.matrixStack();
-            class_4597 vcp = ctx.consumers();
+            MatrixStack m = ctx.matrixStack();
+            VertexConsumerProvider vcp = ctx.consumers();
             if (m == null || vcp == null) {
                 return;
             }
-            class_243 cam = ctx.camera().method_19326();
-            m.method_22903();
-            m.method_22904(-cam.field_1352, -cam.field_1351, -cam.field_1350);
-            class_4588 vc = vcp.getBuffer(LAYER);
+            Vec3d cam = ctx.camera().getPos();
+            m.push();
+            m.translate(-cam.x, -cam.y, -cam.z);
+            VertexConsumer vc = vcp.getBuffer(LAYER);
             if (storage.enabled) {
-                int r = (Integer)mc.field_1690.method_42503().method_41753();
-                int cx = mc.field_1724.method_31476().field_9181;
-                int cz = mc.field_1724.method_31476().field_9180;
+                int r = mc.options.getViewDistance().getValue();
+                int cx = mc.player.getChunkPos().x;
+                int cz = mc.player.getChunkPos().z;
                 for (int x = cx - r; x <= cx + r; ++x) {
                     for (int z = cz - r; z <= cz + r; ++z) {
-                        class_2818 c = mc.field_1687.method_2935().method_2857(x, z, class_2806.field_12803, false);
-                        if (!(c instanceof class_2818)) continue;
-                        class_2818 wc = c;
-                        for (class_2586 be : wc.method_12214().values()) {
+                        Chunk c = mc.world.getChunk(x, z, ChunkStatus.FULL, false);
+                        if (!(c instanceof WorldChunk wc)) continue;
+                        for (BlockEntity be : wc.getBlockEntities().values()) {
                             float[] col = Render.storageColor(be);
                             if (col == null) continue;
-                            class_9974.method_62295((class_4587)m, (class_4588)vc, (class_238)new class_238(be.method_11016()), (float)col[0], (float)col[1], (float)col[2], (float)1.0f);
+                            VertexRendering.drawBox(m, vc, new Box(be.getPos()), col[0], col[1], col[2], 1.0f);
                         }
                     }
                 }
             }
-            for (class_1297 e : mc.field_1687.method_18112()) {
-                class_1657 p;
-                if (!(e instanceof class_1657) || (p = (class_1657)e) == mc.field_1724) continue;
+            for (Entity e : mc.world.getEntities()) {
+                if (!(e instanceof PlayerEntity p) || p == mc.player) continue;
                 if (esp.enabled) {
-                    class_9974.method_62295((class_4587)m, (class_4588)vc, (class_238)p.method_5829(), (float)1.0f, (float)0.1f, (float)0.15f, (float)1.0f);
+                    VertexRendering.drawBox(m, vc, p.getBoundingBox(), 1.0f, 0.1f, 0.15f, 1.0f);
                 }
                 if (!tracers.enabled) continue;
-                class_243 s = cam.method_1019(mc.field_1724.method_5828(1.0f));
-                class_243 t = p.method_19538().method_1031(0.0, (double)(p.method_17682() / 2.0f), 0.0);
-                class_243 d = t.method_1020(s).method_1029();
-                class_4587.class_4665 en = m.method_23760();
-                vc.method_56824(en, (float)s.field_1352, (float)s.field_1351, (float)s.field_1350).method_1336(255, 30, 40, 255).method_60831(en, (float)d.field_1352, (float)d.field_1351, (float)d.field_1350);
-                vc.method_56824(en, (float)t.field_1352, (float)t.field_1351, (float)t.field_1350).method_1336(255, 30, 40, 255).method_60831(en, (float)d.field_1352, (float)d.field_1351, (float)d.field_1350);
+                Vec3d s = cam.add(mc.player.getRotationVec(1.0f));
+                Vec3d t = p.getPos().add(0.0, p.getHeight() / 2.0f, 0.0);
+                Vec3d d = t.subtract(s).normalize();
+                MatrixStack.Entry en = m.peek();
+                vc.vertex(en, (float) s.x, (float) s.y, (float) s.z).color(255, 30, 40, 255).normal(en, (float) d.x, (float) d.y, (float) d.z);
+                vc.vertex(en, (float) t.x, (float) t.y, (float) t.z).color(255, 30, 40, 255).normal(en, (float) d.x, (float) d.y, (float) d.z);
             }
-            m.method_22909();
-            if (vcp instanceof class_4597.class_4598) {
-                class_4597.class_4598 imm = (class_4597.class_4598)vcp;
-                imm.method_22994(LAYER);
+            m.pop();
+            if (vcp instanceof VertexConsumerProvider.Immediate imm) {
+                imm.draw(LAYER);
             }
         }
 
-        private static float[] storageColor(class_2586 be) {
-            if (be instanceof class_2646) {
+        private static float[] storageColor(BlockEntity be) {
+            if (be instanceof ChestBlockEntity) {
                 return new float[]{1.0f, 0.15f, 0.15f};
             }
-            if (be instanceof class_2595) {
+            if (be instanceof BarrelBlockEntity) {
                 return new float[]{1.0f, 0.6f, 0.1f};
             }
-            if (be instanceof class_2611) {
+            if (be instanceof EnderChestBlockEntity) {
                 return new float[]{0.7f, 0.2f, 1.0f};
             }
-            if (be instanceof class_3719) {
+            if (be instanceof ShulkerBoxBlockEntity) {
                 return new float[]{0.7f, 0.45f, 0.2f};
             }
-            if (be instanceof class_2627) {
+            if (be instanceof BrewingStandBlockEntity) {
                 return new float[]{1.0f, 0.4f, 0.8f};
             }
-            if (be instanceof class_2614 || be instanceof class_2601 || be instanceof class_3866) {
+            if (be instanceof FurnaceBlockEntity || be instanceof HopperBlockEntity) {
                 return new float[]{0.6f, 0.6f, 0.6f};
             }
             return null;
         }
     }
 
-    public static class Xray
-    extends Module {
-        public final Set<class_2248> blocks = Set.of(class_2246.field_10442, class_2246.field_29029, class_2246.field_10571, class_2246.field_29026, class_2246.field_23077, class_2246.field_10212, class_2246.field_29027, class_2246.field_10013, class_2246.field_29220, class_2246.field_10418, class_2246.field_29219, class_2246.field_10080, class_2246.field_29030, class_2246.field_10090, class_2246.field_29028, class_2246.field_27120, class_2246.field_29221, class_2246.field_10213, class_2246.field_22109, class_2246.field_10164, class_2246.field_10034, class_2246.field_10260);
+    public static class Xray extends Module {
+        public final Set<Block> blocks = Set.of(
+                Blocks.COAL_ORE, Blocks.DEEPSLATE_COAL_ORE,
+                Blocks.IRON_ORE, Blocks.DEEPSLATE_IRON_ORE,
+                Blocks.COPPER_ORE, Blocks.DEEPSLATE_COPPER_ORE,
+                Blocks.GOLD_ORE, Blocks.DEEPSLATE_GOLD_ORE,
+                Blocks.REDSTONE_ORE, Blocks.DEEPSLATE_REDSTONE_ORE,
+                Blocks.EMERALD_ORE, Blocks.DEEPSLATE_EMERALD_ORE,
+                Blocks.LAPIS_ORE, Blocks.DEEPSLATE_LAPIS_ORE,
+                Blocks.DIAMOND_ORE, Blocks.DEEPSLATE_DIAMOND_ORE,
+                Blocks.NETHER_GOLD_ORE, Blocks.NETHER_QUARTZ_ORE,
+                Blocks.ANCIENT_DEBRIS
+        );
 
         public Xray() {
             super("Xray", "Show only ores");
@@ -351,64 +389,60 @@ implements ClientModInitializer {
 
         @Override
         public void onEnable() {
-            if (Xray.mc.field_1769 != null) {
-                Xray.mc.field_1769.method_3279();
+            if (Xray.mc.worldRenderer != null) {
+                Xray.mc.worldRenderer.reload();
             }
         }
 
         @Override
         public void onDisable() {
-            if (Xray.mc.field_1769 != null) {
-                Xray.mc.field_1769.method_3279();
+            if (Xray.mc.worldRenderer != null) {
+                Xray.mc.worldRenderer.reload();
             }
         }
     }
 
-    public static class Fullbright
-    extends Module {
+    public static class Fullbright extends Module {
         public Fullbright() {
             super("Fullbright", "See in the dark");
         }
 
         @Override
         public void onTick() {
-            if (Fullbright.mc.field_1724 == null) {
+            if (Fullbright.mc.player == null) {
                 return;
             }
-            Fullbright.mc.field_1724.method_6092(new class_1293(class_1294.field_5925, 500, 0, false, false, false));
+            Fullbright.mc.player.addStatusEffect(new StatusEffectInstance(StatusEffects.NIGHT_VISION, 500, 0, false, false, false));
         }
 
         @Override
         public void onDisable() {
-            if (Fullbright.mc.field_1724 != null) {
-                Fullbright.mc.field_1724.method_6016(class_1294.field_5925);
+            if (Fullbright.mc.player != null) {
+                Fullbright.mc.player.removeStatusEffect(StatusEffects.NIGHT_VISION);
             }
         }
     }
 
-    public static class Tracers
-    extends Module {
+    public static class Tracers extends Module {
         public Tracers() {
             super("Tracers", "Lines pointing to players");
         }
     }
 
-    public static class PlayerEsp
-    extends Module {
+    public static class PlayerEsp extends Module {
         public PlayerEsp() {
             super("Player ESP", "Boxes around players through walls");
         }
     }
 
-    public static class StorageEsp
-    extends Module {
+    public static class StorageEsp extends Module {
         public StorageEsp() {
             super("Storage ESP", "Chests, barrels, shulkers through walls");
         }
     }
 
     public static abstract class Module {
-        protected static final class_310 mc = class_310.method_1551();
+        protected static final MinecraftClient mc = MinecraftClient.getInstance();
         public final String name;
         public final String description;
         public boolean enabled;
@@ -419,7 +453,7 @@ implements ClientModInitializer {
         }
 
         public void toggle() {
-            boolean bl = this.enabled = !this.enabled;
+            this.enabled = !this.enabled;
             if (this.enabled) {
                 this.onEnable();
             } else {
