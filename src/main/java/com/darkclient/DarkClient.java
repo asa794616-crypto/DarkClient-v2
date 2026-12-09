@@ -6,9 +6,10 @@ import com.mojang.blaze3d.platform.DepthTestFunction;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.OptionalDouble;
-import java.util.Random;
 import java.util.Set;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
@@ -19,8 +20,10 @@ import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
 import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderContext;
 import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderEvents;
 import net.minecraft.block.Block;
+import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
 import net.minecraft.block.entity.BarrelBlockEntity;
+import net.minecraft.block.entity.BeaconBlockEntity;
 import net.minecraft.block.entity.BlockEntity;
 import net.minecraft.block.entity.BrewingStandBlockEntity;
 import net.minecraft.block.entity.ChestBlockEntity;
@@ -56,6 +59,7 @@ import net.minecraft.util.Hand;
 import net.minecraft.util.Identifier;
 import net.minecraft.util.hit.EntityHitResult;
 import net.minecraft.util.hit.HitResult;
+import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.chunk.Chunk;
@@ -66,6 +70,7 @@ import org.lwjgl.glfw.GLFW;
 public class DarkClient implements ClientModInitializer {
     public static final String NAME = "DarkClient";
     private static KeyBinding guiKey;
+    private static KeyBinding altGuiKey;
     private static boolean openGui;
     private static boolean wasInWorld;
 
@@ -76,6 +81,12 @@ public class DarkClient implements ClientModInitializer {
                 "key.darkclient.gui",
                 InputUtil.Type.KEYSYM,
                 GLFW.GLFW_KEY_RIGHT_SHIFT,
+                "category.darkclient"
+        ));
+        altGuiKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                "key.darkclient.gui_alt",
+                InputUtil.Type.KEYSYM,
+                GLFW.GLFW_KEY_G,
                 "category.darkclient"
         ));
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
@@ -91,11 +102,12 @@ public class DarkClient implements ClientModInitializer {
                 while (guiKey != null && guiKey.wasPressed()) {
                     pressed = true;
                 }
-                if ((pressed || openGui) && mc.currentScreen == null) {
-                    mc.setScreen(new ClickGui());
+                while (altGuiKey != null && altGuiKey.wasPressed()) {
+                    pressed = true;
                 }
-                if (openGui && mc.currentScreen != null) {
+                if ((pressed || openGui) && mc.currentScreen == null && mc.player != null) {
                     openGui = false;
+                    mc.setScreen(new ClickGui());
                 }
 
                 boolean inWorld = mc.player != null && mc.world != null;
@@ -114,32 +126,46 @@ public class DarkClient implements ClientModInitializer {
         HudRenderCallback.EVENT.register(Hud::render);
     }
 
+    public enum Category {
+        COMBAT("Combat"),
+        MOVEMENT("Movement"),
+        PROTECTION("Protection"),
+        RENDER("Render");
+
+        public final String title;
+
+        Category(String title) {
+            this.title = title;
+        }
+    }
+
     public static class Modules {
         public static final List<Module> list = new ArrayList<>();
 
         public static void init() {
             list.clear();
-            // Render & ESP
+            // Render
             list.add(new StorageEsp());
+            list.add(new BrokenEsp());
             list.add(new PlayerEsp());
             list.add(new MobEsp());
             list.add(new Tracers());
             list.add(new Xray());
             list.add(new Fullbright());
 
-            // Movement & Flight
+            // Movement
             list.add(new BoatFly());
             list.add(new Sprint());
             list.add(new AutoWalk());
             list.add(new ElytraGlide());
 
-            // Combat & Misc
+            // Combat
             list.add(new TriggerBot());
             list.add(new NoHitDelay());
             list.add(new FastPlace());
             list.add(new AutoEat());
 
-            // Protection & Safety
+            // Protection
             list.add(new AutoLog());
             list.add(new AntiTrap());
             list.add(new NameProtect());
@@ -165,6 +191,14 @@ public class DarkClient implements ClientModInitializer {
             }
         }
 
+        public static List<Module> byCategory(Category cat) {
+            List<Module> out = new ArrayList<>();
+            for (Module m : list) {
+                if (m.category == cat) out.add(m);
+            }
+            return out;
+        }
+
         public static <T extends Module> T get(Class<T> c) {
             for (Module m : list) {
                 if (!c.isInstance(m)) continue;
@@ -174,120 +208,149 @@ public class DarkClient implements ClientModInitializer {
         }
     }
 
+    // Meteor-style black/charcoal/white ClickGUI with left-corner skull image
     public static class ClickGui extends Screen {
-        private static final int W = 196;
-        private static final int ROW_H = 22;
-        private static final int HEAD_H = 34;
-        private static final int MAX_VISIBLE_ROWS = 12;
-        private int x = 24;
-        private int y = 24;
-        private int scroll;
-        private boolean dragging;
-        private double dx;
-        private double dy;
+        private static final Identifier SKULL_TEX = Identifier.of("darkclient", "textures/gui/skull.png");
+        private static final int PANEL_W = 126;
+        private static final int HEADER_H = 18;
+        private static final int ROW_H = 16;
+        private static final int GAP = 8;
+
+        private final Map<Category, int[]> panelPos = new LinkedHashMap<>();
+        private Category draggingCat;
+        private double dragOffsetX;
+        private double dragOffsetY;
+        private String hoveredDesc;
 
         public ClickGui() {
             super(Text.literal(DarkClient.NAME));
+            int startX = 16;
+            int startY = 58;
+            int idx = 0;
+            for (Category c : Category.values()) {
+                panelPos.put(c, new int[]{startX + idx * (PANEL_W + GAP), startY});
+                idx++;
+            }
         }
 
         @Override
         public void render(DrawContext g, int mx, int my, float delta) {
-            g.fill(0, 0, this.width, this.height, 0xFF000000);
-            Random rand = new Random(42);
-            for (int i = 0; i < 80; i++) {
-                int sx = rand.nextInt(Math.max(1, this.width));
-                int sy = rand.nextInt(Math.max(1, this.height));
-                int size = rand.nextBoolean() ? 1 : 2;
-                g.fill(sx, sy, sx + size, sy + size, 0xFFFFFFFF);
-            }
+            g.fill(0, 0, this.width, this.height, 0x99000000);
+            this.hoveredDesc = null;
 
-            int total = Modules.list.size();
-            int visible = Math.min(total, MAX_VISIBLE_ROWS);
-            int maxScroll = Math.max(0, total - visible);
-            if (this.scroll < 0) this.scroll = 0;
-            if (this.scroll > maxScroll) this.scroll = maxScroll;
+            int imgSize = 36;
+            g.fill(14, 14, 14 + imgSize + 2, 14 + imgSize + 2, Theme.BORDER);
+            g.drawTexture(
+                    RenderLayer::getGuiTextured,
+                    SKULL_TEX,
+                    15,
+                    15,
+                    0.0f,
+                    0.0f,
+                    imgSize,
+                    imgSize,
+                    imgSize,
+                    imgSize
+            );
+            g.fill(54, 14, 178, 51, Theme.PANEL_BG);
+            g.fill(54, 14, 178, 15, Theme.ACCENT_WHITE);
+            g.drawText(this.textRenderer, DarkClient.NAME.toUpperCase(), 62, 20, Theme.TEXT_BRIGHT, false);
+            g.drawText(this.textRenderer, "METEOR DARK // 1.21.5", 62, 33, Theme.TEXT_DIM, false);
 
-            int h = HEAD_H + ROW_H * visible + 6;
-            g.fill(this.x - 1, this.y - 1, this.x + W + 1, this.y + h + 1, Theme.BONE);
-            g.fill(this.x, this.y, this.x + W, this.y + h, Theme.BG);
-            g.fill(this.x, this.y, this.x + W, this.y + HEAD_H, Theme.HEADER);
-            g.fill(this.x, this.y + HEAD_H, this.x + W, this.y + HEAD_H + 1, Theme.BONE);
-            Skull.draw(g, this.x + 4, this.y + 4, 3);
-            g.drawText(this.textRenderer, DarkClient.NAME.toUpperCase(), this.x + 34, this.y + 9, Theme.BONE, false);
-            g.drawText(this.textRenderer, "shield & shadows", this.x + 34, this.y + 20, Theme.MUTED, false);
+            for (Category c : Category.values()) {
+                int[] pos = panelPos.get(c);
+                int px = pos[0];
+                int py = pos[1];
+                List<Module> mods = Modules.byCategory(c);
+                int bodyH = mods.size() * ROW_H + 2;
+                int totalH = HEADER_H + bodyH;
 
-            int ry = this.y + HEAD_H + 4;
-            String hover = null;
-            for (int i = this.scroll; i < this.scroll + visible; i++) {
-                Module m = Modules.list.get(i);
-                boolean over = mx >= this.x && mx <= this.x + W && my >= ry && my < ry + ROW_H;
-                g.fill(this.x + 3, ry, this.x + W - 3, ry + ROW_H - 2, m.enabled ? Theme.ROW_ON : Theme.ROW);
-                if (m.enabled) {
-                    g.fill(this.x + 3, ry, this.x + 6, ry + ROW_H - 2, Theme.BONE);
-                } else if (over) {
-                    g.fill(this.x + 3, ry, this.x + 5, ry + ROW_H - 2, Theme.ACCENT);
+                g.fill(px - 1, py - 1, px + PANEL_W + 1, py + totalH + 1, Theme.BORDER);
+                g.fill(px, py, px + PANEL_W, py + HEADER_H, Theme.HEADER_BG);
+                g.fill(px, py + HEADER_H - 1, px + PANEL_W, py + HEADER_H, Theme.ACCENT_WHITE);
+                g.drawText(this.textRenderer, c.title.toUpperCase(), px + 6, py + 5, Theme.TEXT_BRIGHT, false);
+                g.drawText(this.textRenderer, String.valueOf(mods.size()), px + PANEL_W - 14, py + 5, Theme.TEXT_DIM, false);
+
+                g.fill(px, py + HEADER_H, px + PANEL_W, py + totalH, Theme.PANEL_BG);
+
+                int ry = py + HEADER_H + 1;
+                for (Module m : mods) {
+                    boolean hovered = mx >= px && mx <= px + PANEL_W && my >= ry && my < ry + ROW_H;
+                    int rowColor = m.enabled ? Theme.ROW_ACTIVE : (hovered ? Theme.ROW_HOVER : Theme.ROW_IDLE);
+                    g.fill(px + 1, ry, px + PANEL_W - 1, ry + ROW_H - 1, rowColor);
+
+                    if (m.enabled) {
+                        g.fill(px + 1, ry, px + 3, ry + ROW_H - 1, Theme.ACCENT_WHITE);
+                    }
+
+                    g.drawText(
+                            this.textRenderer,
+                            m.name,
+                            px + 7,
+                            ry + 4,
+                            m.enabled ? Theme.TEXT_BRIGHT : Theme.TEXT_DIM,
+                            false
+                    );
+                    g.drawText(
+                            this.textRenderer,
+                            m.enabled ? "ON" : "OFF",
+                            px + PANEL_W - 22,
+                            ry + 4,
+                            m.enabled ? Theme.ACCENT_WHITE : Theme.TEXT_MUTED,
+                            false
+                    );
+
+                    if (hovered) {
+                        this.hoveredDesc = m.name + ": " + m.description;
+                    }
+                    ry += ROW_H;
                 }
-                g.drawText(this.textRenderer, m.name, this.x + 14, ry + 6, m.enabled ? Theme.TEXT : Theme.MUTED, false);
-                g.drawText(this.textRenderer, m.enabled ? "ON" : "OFF", this.x + W - 30, ry + 6, m.enabled ? Theme.ACCENT : Theme.MUTED, false);
-                if (over) {
-                    hover = m.description;
-                }
-                ry += ROW_H;
             }
 
-            if (maxScroll > 0) {
-                g.drawText(this.textRenderer, (this.scroll + 1) + "-" + (this.scroll + visible) + "/" + total, this.x + W - 46, this.y + 12, Theme.MUTED, false);
+            if (this.hoveredDesc != null) {
+                int tw = this.textRenderer.getWidth(this.hoveredDesc);
+                int tx = Math.min(mx + 8, Math.max(4, this.width - tw - 16));
+                int ty = Math.min(my + 8, Math.max(4, this.height - 20));
+                g.fill(tx - 1, ty - 1, tx + tw + 9, ty + 15, Theme.ACCENT_WHITE);
+                g.fill(tx, ty, tx + tw + 8, ty + 14, Theme.HEADER_BG);
+                g.drawText(this.textRenderer, this.hoveredDesc, tx + 4, ty + 3, Theme.TEXT_BRIGHT, false);
             }
-
-            if (hover != null) {
-                int tw = this.textRenderer.getWidth(hover);
-                g.fill(mx + 6, my + 6, mx + tw + 16, my + 20, Theme.BG);
-                g.drawText(this.textRenderer, hover, mx + 11, my + 9, Theme.TEXT, false);
-            }
-        }
-
-        @Override
-        public boolean mouseScrolled(double mx, double my, double hAmount, double vAmount) {
-            int visible = Math.min(Modules.list.size(), MAX_VISIBLE_ROWS);
-            int maxScroll = Math.max(0, Modules.list.size() - visible);
-            if (vAmount < 0 && this.scroll < maxScroll) {
-                this.scroll++;
-                return true;
-            }
-            if (vAmount > 0 && this.scroll > 0) {
-                this.scroll--;
-                return true;
-            }
-            return super.mouseScrolled(mx, my, hAmount, vAmount);
         }
 
         @Override
         public boolean mouseClicked(double mx, double my, int button) {
-            if (mx >= this.x && mx <= this.x + W && my >= this.y && my <= this.y + HEAD_H) {
-                this.dragging = true;
-                this.dx = mx - this.x;
-                this.dy = my - this.y;
-                return true;
-            }
-            int total = Modules.list.size();
-            int visible = Math.min(total, MAX_VISIBLE_ROWS);
-            int ry = this.y + HEAD_H + 4;
-            for (int i = this.scroll; i < this.scroll + visible; i++) {
-                Module m = Modules.list.get(i);
-                if (mx >= this.x && mx <= this.x + W && my >= ry && my < ry + ROW_H) {
-                    m.toggle();
+            for (Category c : Category.values()) {
+                int[] pos = panelPos.get(c);
+                int px = pos[0];
+                int py = pos[1];
+                List<Module> mods = Modules.byCategory(c);
+                int totalH = HEADER_H + mods.size() * ROW_H + 2;
+
+                if (mx >= px && mx <= px + PANEL_W && my >= py && my <= py + HEADER_H) {
+                    this.draggingCat = c;
+                    this.dragOffsetX = mx - px;
+                    this.dragOffsetY = my - py;
                     return true;
                 }
-                ry += ROW_H;
+
+                int ry = py + HEADER_H + 1;
+                for (Module m : mods) {
+                    if (mx >= px && mx <= px + PANEL_W && my >= ry && my < ry + ROW_H && my <= py + totalH) {
+                        m.toggle();
+                        return true;
+                    }
+                    ry += ROW_H;
+                }
             }
             return super.mouseClicked(mx, my, button);
         }
 
         @Override
         public boolean mouseDragged(double mx, double my, int b, double ddx, double ddy) {
-            if (this.dragging) {
-                this.x = (int) (mx - this.dx);
-                this.y = (int) (my - this.dy);
+            if (this.draggingCat != null) {
+                int[] pos = panelPos.get(this.draggingCat);
+                pos[0] = (int) (mx - this.dragOffsetX);
+                pos[1] = (int) (my - this.dragOffsetY);
                 return true;
             }
             return super.mouseDragged(mx, my, b, ddx, ddy);
@@ -295,7 +358,7 @@ public class DarkClient implements ClientModInitializer {
 
         @Override
         public boolean mouseReleased(double mx, double my, int b) {
-            this.dragging = false;
+            this.draggingCat = null;
             return super.mouseReleased(mx, my, b);
         }
 
@@ -306,6 +369,8 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class Hud {
+        private static final Identifier SKULL_TEX = Identifier.of("darkclient", "textures/gui/skull.png");
+
         public static void render(DrawContext g, RenderTickCounter tick) {
             MinecraftClient mc = MinecraftClient.getInstance();
             if (mc == null || mc.player == null || mc.options.hudHidden) {
@@ -316,56 +381,36 @@ public class DarkClient implements ClientModInitializer {
             String playerTag = (np != null && np.enabled) ? "ProtectedUser" : mc.player.getName().getString();
             String title = DarkClient.NAME + " [" + playerTag + "]  " + mc.getCurrentFps() + " fps";
             int tw = tr.getWidth(title);
-            g.fill(4, 4, 30 + tw + 8, 24, 0xCC0A0A0A);
-            g.fill(4, 23, 30 + tw + 8, 24, Theme.BONE);
-            Skull.draw(g, 8, 8, 2);
-            g.drawText(tr, title, 30, 11, Theme.TEXT, false);
+
+            g.fill(4, 4, 24 + tw + 8, 22, Theme.PANEL_BG);
+            g.fill(4, 21, 24 + tw + 8, 22, Theme.ACCENT_WHITE);
+            g.drawTexture(RenderLayer::getGuiTextured, SKULL_TEX, 6, 6, 0.0f, 0.0f, 14, 14, 14, 14);
+            g.drawText(tr, title, 24, 9, Theme.TEXT_BRIGHT, false);
 
             int y = 4;
             int sw = mc.getWindow().getScaledWidth();
             for (Module m : Modules.list) {
                 if (!m.enabled) continue;
                 int w = tr.getWidth(m.name);
-                g.fill(sw - w - 12, y, sw - 2, y + 12, 0xCC0A0A0A);
-                g.fill(sw - 4, y, sw - 2, y + 12, Theme.BONE);
-                g.drawText(tr, m.name, sw - w - 8, y + 2, Theme.TEXT, false);
+                g.fill(sw - w - 12, y, sw - 2, y + 12, Theme.PANEL_BG);
+                g.fill(sw - 4, y, sw - 2, y + 12, Theme.ACCENT_WHITE);
+                g.drawText(tr, m.name, sw - w - 8, y + 2, Theme.TEXT_BRIGHT, false);
                 y += 13;
             }
         }
     }
 
-    public static class Skull {
-        private static final String[] PIXELS = new String[]{
-                "..XXXX..",
-                ".XXXXXX.",
-                "XXXXXXXX",
-                "XooXXooX",
-                "XooXXooX",
-                "XXXXXXXX",
-                ".X.XX.X.",
-                "..XXXX.."
-        };
-
-        public static void draw(DrawContext g, int x, int y, int s) {
-            for (int r = 0; r < PIXELS.length; ++r) {
-                for (int c = 0; c < PIXELS[r].length(); ++c) {
-                    char ch = PIXELS[r].charAt(c);
-                    if (ch == '.') continue;
-                    g.fill(x + c * s, y + r * s, x + (c + 1) * s, y + (r + 1) * s, ch == 'o' ? Theme.ACCENT : Theme.BONE);
-                }
-            }
-        }
-    }
-
     public static class Theme {
-        public static final int BG = 0xCC0A0A0A;
-        public static final int HEADER = 0xFF1A0000;
-        public static final int ROW = 0xFF111111;
-        public static final int ROW_ON = 0xFF3A0000;
-        public static final int BONE = 0xFFD9D4D3;
-        public static final int ACCENT = 0xFFCFF848;
-        public static final int TEXT = 0xFFE6E2E0;
-        public static final int MUTED = 0xFF6F7073;
+        public static final int PANEL_BG = 0xE60B0B0D;
+        public static final int HEADER_BG = 0xFF141418;
+        public static final int ROW_IDLE = 0xFF101013;
+        public static final int ROW_HOVER = 0xFF1C1C21;
+        public static final int ROW_ACTIVE = 0xFF26262C;
+        public static final int BORDER = 0xFF2B2B30;
+        public static final int ACCENT_WHITE = 0xFFF2F2F5;
+        public static final int TEXT_BRIGHT = 0xFFFFFFFF;
+        public static final int TEXT_DIM = 0xFFB8B8C2;
+        public static final int TEXT_MUTED = 0xFF6E6E78;
     }
 
     public static class Render {
@@ -396,16 +441,18 @@ public class DarkClient implements ClientModInitializer {
                     return;
                 }
                 StorageEsp storage = Modules.get(StorageEsp.class);
+                BrokenEsp brokenEsp = Modules.get(BrokenEsp.class);
                 PlayerEsp esp = Modules.get(PlayerEsp.class);
                 MobEsp mobEsp = Modules.get(MobEsp.class);
                 Tracers tracers = Modules.get(Tracers.class);
 
                 boolean sOn = storage != null && storage.enabled;
+                boolean bOn = brokenEsp != null && brokenEsp.enabled;
                 boolean pOn = esp != null && esp.enabled;
                 boolean mOn = mobEsp != null && mobEsp.enabled;
                 boolean tOn = tracers != null && tracers.enabled;
 
-                if (!(sOn || pOn || mOn || tOn)) {
+                if (!(sOn || bOn || pOn || mOn || tOn)) {
                     return;
                 }
                 MatrixStack m = ctx.matrixStack();
@@ -417,9 +464,10 @@ public class DarkClient implements ClientModInitializer {
                 m.push();
                 m.translate(-cam.x, -cam.y, -cam.z);
                 VertexConsumer vc = vcp.getBuffer(LAYER);
+                Vec3d lineStart = cam.add(mc.player.getRotationVec(1.0f));
 
                 if (sOn) {
-                    int r = mc.options.getViewDistance().getValue();
+                    int r = Math.min(4, mc.options.getViewDistance().getValue());
                     int cx = mc.player.getChunkPos().x;
                     int cz = mc.player.getChunkPos().z;
                     for (int x = cx - r; x <= cx + r; ++x) {
@@ -429,9 +477,18 @@ public class DarkClient implements ClientModInitializer {
                             for (BlockEntity be : wc.getBlockEntities().values()) {
                                 float[] col = Render.storageColor(be);
                                 if (col == null) continue;
-                                VertexRendering.drawBox(m, vc, new Box(be.getPos()), col[0], col[1], col[2], 1.0f);
+                                BlockPos bp = be.getPos();
+                                VertexRendering.drawBox(m, vc, new Box(bp), col[0], col[1], col[2], 1.0f);
+                                Vec3d target = Vec3d.ofCenter(bp);
+                                drawLine(m, vc, lineStart, target, col[0], col[1], col[2]);
                             }
                         }
+                    }
+                }
+
+                if (bOn && brokenEsp != null) {
+                    for (Box box : brokenEsp.detectedBoxes) {
+                        VertexRendering.drawBox(m, vc, box, 1.0f, 0.85f, 0.1f, 1.0f);
                     }
                 }
 
@@ -442,12 +499,8 @@ public class DarkClient implements ClientModInitializer {
                             VertexRendering.drawBox(m, vc, p.getBoundingBox(), 1.0f, 0.1f, 0.15f, 1.0f);
                         }
                         if (tOn) {
-                            Vec3d s = cam.add(mc.player.getRotationVec(1.0f));
                             Vec3d t = p.getPos().add(0.0, p.getHeight() / 2.0f, 0.0);
-                            Vec3d d = t.subtract(s).normalize();
-                            MatrixStack.Entry en = m.peek();
-                            vc.vertex(en, (float) s.x, (float) s.y, (float) s.z).color(255, 30, 40, 255).normal(en, (float) d.x, (float) d.y, (float) d.z);
-                            vc.vertex(en, (float) t.x, (float) t.y, (float) t.z).color(255, 30, 40, 255).normal(en, (float) d.x, (float) d.y, (float) d.z);
+                            drawLine(m, vc, lineStart, t, 1.0f, 0.12f, 0.16f);
                         }
                     } else if (mOn && e instanceof HostileEntity mob) {
                         VertexRendering.drawBox(m, vc, mob.getBoundingBox(), 1.0f, 0.65f, 0.0f, 1.0f);
@@ -460,6 +513,19 @@ public class DarkClient implements ClientModInitializer {
                 }
             } catch (Throwable ignored) {
             }
+        }
+
+        private static void drawLine(MatrixStack m, VertexConsumer vc, Vec3d s, Vec3d t, float r, float g, float b) {
+            Vec3d d = t.subtract(s);
+            double len = d.length();
+            if (len < 1e-4) return;
+            Vec3d n = d.multiply(1.0 / len);
+            MatrixStack.Entry en = m.peek();
+            int ir = (int) (r * 255);
+            int ig = (int) (g * 255);
+            int ib = (int) (b * 255);
+            vc.vertex(en, (float) s.x, (float) s.y, (float) s.z).color(ir, ig, ib, 255).normal(en, (float) n.x, (float) n.y, (float) n.z);
+            vc.vertex(en, (float) t.x, (float) t.y, (float) t.z).color(ir, ig, ib, 255).normal(en, (float) n.x, (float) n.y, (float) n.z);
         }
 
         private static float[] storageColor(BlockEntity be) {
@@ -475,6 +541,9 @@ public class DarkClient implements ClientModInitializer {
             if (be instanceof ShulkerBoxBlockEntity) {
                 return new float[]{0.7f, 0.45f, 0.2f};
             }
+            if (be instanceof BeaconBlockEntity) {
+                return new float[]{0.1f, 0.95f, 0.95f};
+            }
             if (be instanceof BrewingStandBlockEntity) {
                 return new float[]{1.0f, 0.4f, 0.8f};
             }
@@ -485,11 +554,75 @@ public class DarkClient implements ClientModInitializer {
         }
     }
 
-    // --- MOVEMENT & BOAT FLY ---
+    // Detects hollowed/excavated pockets underground or below the player and draws boxes around them
+    public static class BrokenEsp extends Module {
+        public final List<Box> detectedBoxes = new ArrayList<>();
+        private int tickCounter;
+
+        public BrokenEsp() {
+            super("BrokenESP", "Box excavated/broken spaces below & around you", Category.RENDER);
+        }
+
+        @Override
+        public void onDisable() {
+            detectedBoxes.clear();
+        }
+
+        @Override
+        public void onTick() {
+            if (mc.player == null || mc.world == null) return;
+            tickCounter++;
+            if (tickCounter % 15 != 0) return;
+
+            List<Box> found = new ArrayList<>();
+            BlockPos origin = mc.player.getBlockPos();
+            int radiusX = 16;
+            int radiusZ = 16;
+            int minY = Math.max(mc.world.getBottomY() + 1, origin.getY() - 28);
+            int maxY = Math.min(mc.world.getTopY(net.minecraft.world.Heightmap.Type.WORLD_SURFACE, origin.getX(), origin.getZ()) - 2, origin.getY() + 4);
+
+            BlockPos.Mutable pos = new BlockPos.Mutable();
+            for (int x = origin.getX() - radiusX; x <= origin.getX() + radiusX; x += 2) {
+                for (int z = origin.getZ() - radiusZ; z <= origin.getZ() + radiusZ; z += 2) {
+                    for (int y = minY; y <= maxY; y += 2) {
+                        pos.set(x, y, z);
+                        BlockState state = mc.world.getBlockState(pos);
+                        if (!state.isAir()) continue;
+
+                        // Check if surrounded by solid stone/deepslate/dirt (likely a dug tunnel/room/cave below surface)
+                        int solidNeighbors = 0;
+                        if (isSolidGround(mc.world.getBlockState(pos.north()))) solidNeighbors++;
+                        if (isSolidGround(mc.world.getBlockState(pos.south()))) solidNeighbors++;
+                        if (isSolidGround(mc.world.getBlockState(pos.east()))) solidNeighbors++;
+                        if (isSolidGround(mc.world.getBlockState(pos.west()))) solidNeighbors++;
+                        if (isSolidGround(mc.world.getBlockState(pos.up()))) solidNeighbors++;
+                        if (isSolidGround(mc.world.getBlockState(pos.down()))) solidNeighbors++;
+
+                        if (solidNeighbors >= 4) {
+                            found.add(new Box(x, y, z, x + 2.0, y + 2.0, z + 2.0));
+                            if (found.size() >= 180) {
+                                detectedBoxes.clear();
+                                detectedBoxes.addAll(found);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            detectedBoxes.clear();
+            detectedBoxes.addAll(found);
+        }
+
+        private boolean isSolidGround(BlockState s) {
+            return s != null && !s.isAir() && s.isOpaque() && !s.isOf(Blocks.BEDROCK);
+        }
+    }
+
+    // --- MOVEMENT ---
 
     public static class BoatFly extends Module {
         public BoatFly() {
-            super("BoatFly", "Fly and control height while riding a boat");
+            super("BoatFly", "Fly and control height while riding a boat", Category.MOVEMENT);
         }
 
         @Override
@@ -515,7 +648,7 @@ public class DarkClient implements ClientModInitializer {
 
     public static class Sprint extends Module {
         public Sprint() {
-            super("Sprint", "Automatically sprint while moving forward");
+            super("Sprint", "Automatically sprint while moving forward", Category.MOVEMENT);
         }
 
         @Override
@@ -530,7 +663,7 @@ public class DarkClient implements ClientModInitializer {
 
     public static class AutoWalk extends Module {
         public AutoWalk() {
-            super("AutoWalk", "Walk forward automatically");
+            super("AutoWalk", "Walk forward automatically", Category.MOVEMENT);
         }
 
         @Override
@@ -550,7 +683,7 @@ public class DarkClient implements ClientModInitializer {
 
     public static class ElytraGlide extends Module {
         public ElytraGlide() {
-            super("ElytraGlide", "Smooth glide control with elytra");
+            super("ElytraGlide", "Smooth glide control with elytra", Category.MOVEMENT);
         }
 
         @Override
@@ -567,11 +700,11 @@ public class DarkClient implements ClientModInitializer {
         }
     }
 
-    // --- COMBAT & MISC ---
+    // --- COMBAT ---
 
     public static class TriggerBot extends Module {
         public TriggerBot() {
-            super("TriggerBot", "Attack target under crosshair when cooldown is ready");
+            super("TriggerBot", "Attack target under crosshair when cooldown is ready", Category.COMBAT);
         }
 
         @Override
@@ -591,7 +724,7 @@ public class DarkClient implements ClientModInitializer {
 
     public static class NoHitDelay extends Module {
         public NoHitDelay() {
-            super("NoHitDelay", "Keep fall distance reset for smoother combat");
+            super("NoHitDelay", "Keep fall distance reset for smoother combat", Category.COMBAT);
         }
 
         @Override
@@ -604,7 +737,7 @@ public class DarkClient implements ClientModInitializer {
 
     public static class FastPlace extends Module {
         public FastPlace() {
-            super("FastPlace", "Faster right-click block/item usage");
+            super("FastPlace", "Faster right-click block/item usage", Category.COMBAT);
         }
 
         @Override
@@ -617,7 +750,7 @@ public class DarkClient implements ClientModInitializer {
 
     public static class AutoEat extends Module {
         public AutoEat() {
-            super("AutoEat", "Automatically eat when hunger is low");
+            super("AutoEat", "Automatically eat when hunger is low", Category.COMBAT);
         }
 
         @Override
@@ -639,11 +772,11 @@ public class DarkClient implements ClientModInitializer {
         }
     }
 
-    // --- PROTECTION & SAFETY ---
+    // --- PROTECTION ---
 
     public static class AutoLog extends Module {
         public AutoLog() {
-            super("AutoLog", "Disconnect safely when health drops to 6 HP or lower");
+            super("AutoLog", "Disconnect safely when health drops to 6 HP or lower", Category.PROTECTION);
         }
 
         @Override
@@ -659,7 +792,7 @@ public class DarkClient implements ClientModInitializer {
 
     public static class AntiTrap extends Module {
         public AntiTrap() {
-            super("AntiTrap", "Helps step up blocks and avoid fall damage when trapped");
+            super("AntiTrap", "Helps step up blocks and avoid fall damage when trapped", Category.PROTECTION);
         }
 
         @Override
@@ -675,11 +808,11 @@ public class DarkClient implements ClientModInitializer {
 
     public static class NameProtect extends Module {
         public NameProtect() {
-            super("NameProtect", "Mask your player name in HUD");
+            super("NameProtect", "Mask your player name in HUD", Category.PROTECTION);
         }
     }
 
-    // --- ESP & VISUALS ---
+    // --- RENDER ---
 
     public static class Xray extends Module {
         public final Set<Block> blocks = Set.of(
@@ -696,7 +829,7 @@ public class DarkClient implements ClientModInitializer {
         );
 
         public Xray() {
-            super("Xray", "Show only ores");
+            super("Xray", "Show only ores", Category.RENDER);
         }
 
         @Override
@@ -716,7 +849,7 @@ public class DarkClient implements ClientModInitializer {
 
     public static class Fullbright extends Module {
         public Fullbright() {
-            super("Fullbright", "See in the dark");
+            super("Fullbright", "See in the dark", Category.RENDER);
         }
 
         @Override
@@ -735,25 +868,25 @@ public class DarkClient implements ClientModInitializer {
 
     public static class Tracers extends Module {
         public Tracers() {
-            super("Tracers", "Lines pointing to players");
+            super("Tracers", "Lines pointing to players", Category.RENDER);
         }
     }
 
     public static class PlayerEsp extends Module {
         public PlayerEsp() {
-            super("Player ESP", "Boxes around players through walls");
+            super("Player ESP", "Boxes around players through walls", Category.RENDER);
         }
     }
 
     public static class MobEsp extends Module {
         public MobEsp() {
-            super("Mob ESP", "Boxes around hostile mobs through walls");
+            super("Mob ESP", "Boxes around hostile mobs through walls", Category.RENDER);
         }
     }
 
     public static class StorageEsp extends Module {
         public StorageEsp() {
-            super("Storage ESP", "Chests, barrels, shulkers through walls");
+            super("Storage ESP", "Boxes & lines to chests, beacons, shulkers", Category.RENDER);
         }
     }
 
@@ -761,11 +894,13 @@ public class DarkClient implements ClientModInitializer {
         protected static final MinecraftClient mc = MinecraftClient.getInstance();
         public final String name;
         public final String description;
+        public final Category category;
         public boolean enabled;
 
-        protected Module(String name, String description) {
+        protected Module(String name, String description, Category category) {
             this.name = name;
             this.description = description;
+            this.category = category;
         }
 
         public void toggle() {
