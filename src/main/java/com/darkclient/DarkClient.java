@@ -1,8 +1,13 @@
 package com.darkclient;
 
+import com.mojang.blaze3d.pipeline.BlendFunction;
 import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.blaze3d.platform.DepthTestFunction;
-import com.mojang.brigadier.builder.LiteralArgumentBuilder;
+import com.mojang.blaze3d.vertex.VertexFormat;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -16,120 +21,384 @@ import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
 import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderContext;
 import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderEvents;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.block.Block;
+import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
 import net.minecraft.block.entity.BarrelBlockEntity;
+import net.minecraft.block.entity.BeaconBlockEntity;
 import net.minecraft.block.entity.BlockEntity;
 import net.minecraft.block.entity.BrewingStandBlockEntity;
 import net.minecraft.block.entity.ChestBlockEntity;
+import net.minecraft.block.entity.DispenserBlockEntity;
+import net.minecraft.block.entity.DropperBlockEntity;
 import net.minecraft.block.entity.EnderChestBlockEntity;
 import net.minecraft.block.entity.FurnaceBlockEntity;
 import net.minecraft.block.entity.HopperBlockEntity;
-import net.minecraft.block.entity.MobSpawnerBlockEntity;
 import net.minecraft.block.entity.ShulkerBoxBlockEntity;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.font.TextRenderer;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.render.RenderLayer;
 import net.minecraft.client.render.RenderPhase;
 import net.minecraft.client.render.RenderTickCounter;
 import net.minecraft.client.render.VertexConsumer;
 import net.minecraft.client.render.VertexConsumerProvider;
+import net.minecraft.client.render.VertexFormats;
 import net.minecraft.client.render.VertexRendering;
 import net.minecraft.client.util.InputUtil;
 import net.minecraft.client.util.math.MatrixStack;
+import net.minecraft.component.DataComponentTypes;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.EquipmentSlot;
-import net.minecraft.entity.ItemEntity;
 import net.minecraft.entity.LivingEntity;
 import net.minecraft.entity.effect.StatusEffectInstance;
 import net.minecraft.entity.effect.StatusEffects;
 import net.minecraft.entity.mob.HostileEntity;
-import net.minecraft.entity.mob.MobEntity;
 import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.entity.player.PlayerInventory;
-import net.minecraft.entity.projectile.ArrowEntity;
-import net.minecraft.item.Item;
+import net.minecraft.entity.vehicle.AbstractBoatEntity;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
 import net.minecraft.screen.slot.SlotActionType;
 import net.minecraft.text.Text;
 import net.minecraft.util.Hand;
+import net.minecraft.util.Identifier;
+import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.hit.EntityHitResult;
 import net.minecraft.util.hit.HitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
+import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.Heightmap;
+import net.minecraft.world.World;
 import net.minecraft.world.chunk.Chunk;
 import net.minecraft.world.chunk.ChunkStatus;
 import net.minecraft.world.chunk.WorldChunk;
 import org.lwjgl.glfw.GLFW;
 
 public class DarkClient implements ClientModInitializer {
-    public static final String NAME = "DARKCLIENT";
-    public static final String SUBTITLE = "1.21.5 // FABRIC";
-    public static final int MODULES_PER_CATEGORY = 20;
+    public static final String NAME = "DarkClient";
     private static KeyBinding guiKey;
+    private static KeyBinding altGuiKey;
     private static boolean openGui;
-    private static int tickCounter;
-    private static String statusBanner = "";
-    private static int statusTimer = 0;
-    private static int themeIndex = 0;
-    private static boolean compactRows = false;
-    private static boolean snapDrag = false;
-    private static boolean autoSaveEnabled = true;
+    private static boolean wasInWorld;
+    private static String searchFilter = "";
+    private static int globalTick;
+    private static final boolean[] prevKeyDown = new boolean[GLFW.GLFW_KEY_LAST + 1];
+
+    public static int countEntities(World world) {
+        if (world == null) return 0;
+        int count = 0;
+        for (Entity ignored : world.getEntities()) {
+            count++;
+        }
+        return count;
+    }
 
     @Override
     public void onInitializeClient() {
-        Modules.init();
-        guiKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
-                "key.darkclient.gui",
-                InputUtil.Type.KEYSYM,
-                GLFW.GLFW_KEY_RIGHT_SHIFT,
-                "category.darkclient"
-        ));
-        ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
-                dispatcher.register((LiteralArgumentBuilder) ClientCommandManager.literal("dc").executes(ctx -> {
-                    openGui = true;
-                    return 1;
-                }))
-        );
-        ClientTickEvents.END_CLIENT_TICK.register(mc -> {
-            tickCounter++;
-            if (statusTimer > 0) {
-                statusTimer--;
-                if (statusTimer == 0) {
-                    statusBanner = "";
+        try {
+            Modules.init();
+            ConfigManager.load();
+
+            guiKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                    "key.darkclient.gui",
+                    InputUtil.Type.KEYSYM,
+                    GLFW.GLFW_KEY_RIGHT_SHIFT,
+                    "category.darkclient"
+            ));
+            altGuiKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                    "key.darkclient.gui_alt",
+                    InputUtil.Type.KEYSYM,
+                    GLFW.GLFW_KEY_G,
+                    "category.darkclient"
+            ));
+
+            ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
+                    dispatcher.register(ClientCommandManager.literal("dc").executes(ctx -> {
+                        openGui = true;
+                        return 1;
+                    }))
+            );
+
+            ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+                if (mc == null) return;
+                try {
+                    globalTick++;
+                    handleModuleKeybinds(mc);
+
+                    boolean pressed = false;
+                    while (guiKey != null && guiKey.wasPressed()) {
+                        pressed = true;
+                    }
+                    while (altGuiKey != null && altGuiKey.wasPressed()) {
+                        pressed = true;
+                    }
+                    if ((pressed || openGui) && mc.currentScreen == null && mc.player != null) {
+                        openGui = false;
+                        mc.setScreen(new ClickGui());
+                    }
+
+                    boolean inWorld = mc.player != null && mc.world != null;
+                    if (!inWorld && wasInWorld) {
+                        Modules.onWorldLeave();
+                        ConfigManager.save();
+                    }
+                    wasInWorld = inWorld;
+
+                    if (inWorld) {
+                        Modules.tick();
+                    }
+                } catch (Throwable ignored) {
                 }
-            }
-            boolean pressed = false;
-            while (guiKey.wasPressed()) {
-                pressed = true;
-            }
-            if ((pressed || openGui) && mc.currentScreen == null) {
-                mc.setScreen(new ColumnGui());
-            }
-            if (openGui && mc.currentScreen != null) {
-                openGui = false;
-            }
-            if (mc.player != null && mc.world != null) {
-                Modules.tick(mc);
-            }
-        });
-        WorldRenderEvents.LAST.register(Render::onWorldRender);
-        HudRenderCallback.EVENT.register(Hud::render);
+            });
+
+            WorldRenderEvents.LAST.register(Render::onWorldRender);
+            HudRenderCallback.EVENT.register(Hud::render);
+        } catch (Throwable ignored) {
+        }
     }
 
-    public static void setStatus(String msg) {
-        statusBanner = msg;
-        statusTimer = 80;
+    private static void handleModuleKeybinds(MinecraftClient mc) {
+        if (mc.getWindow() == null || mc.currentScreen != null) return;
+        long handle = mc.getWindow().getHandle();
+        for (int k = GLFW.GLFW_KEY_SPACE; k <= GLFW.GLFW_KEY_LAST; k++) {
+            boolean down = false;
+            try {
+                down = GLFW.glfwGetKey(handle, k) == GLFW.GLFW_PRESS;
+            } catch (Throwable ignored) {
+            }
+            boolean justPressed = down && !prevKeyDown[k];
+            prevKeyDown[k] = down;
+
+            if (justPressed) {
+                for (Module m : Modules.list) {
+                    if (m.keybind == k) {
+                        m.toggle();
+                        ConfigManager.save();
+                    }
+                }
+            }
+        }
+    }
+
+    public static String keyName(int keyCode) {
+        if (keyCode <= GLFW.GLFW_KEY_UNKNOWN) return "بلا زر";
+        String name = GLFW.glfwGetKeyName(keyCode, 0);
+        if (name != null && !name.isBlank()) {
+            return name.toUpperCase();
+        }
+        return switch (keyCode) {
+            case GLFW.GLFW_KEY_SPACE -> "SPACE";
+            case GLFW.GLFW_KEY_LEFT_SHIFT -> "L-SHIFT";
+            case GLFW.GLFW_KEY_RIGHT_SHIFT -> "R-SHIFT";
+            case GLFW.GLFW_KEY_LEFT_CONTROL -> "L-CTRL";
+            case GLFW.GLFW_KEY_LEFT_ALT -> "L-ALT";
+            case GLFW.GLFW_KEY_TAB -> "TAB";
+            case GLFW.GLFW_KEY_ENTER -> "ENTER";
+            default -> "KEY_" + keyCode;
+        };
+    }
+
+    public static abstract class Setting {
+        public final String name;
+
+        protected Setting(String name) {
+            this.name = name;
+        }
+
+        public abstract String valueLabel();
+
+        public abstract void cycle(boolean forward);
+
+        public abstract void resetDefault();
+
+        public abstract String serialize();
+
+        public abstract void deserialize(String raw);
+    }
+
+    public static class BoolSetting extends Setting {
+        public boolean value;
+        public final boolean defaultValue;
+
+        public BoolSetting(String name, boolean defaultValue) {
+            super(name);
+            this.value = defaultValue;
+            this.defaultValue = defaultValue;
+        }
+
+        @Override
+        public String valueLabel() {
+            return value ? "شغال" : "طافي";
+        }
+
+        @Override
+        public void cycle(boolean forward) {
+            this.value = !this.value;
+        }
+
+        @Override
+        public void resetDefault() {
+            this.value = this.defaultValue;
+        }
+
+        @Override
+        public String serialize() {
+            return Boolean.toString(value);
+        }
+
+        @Override
+        public void deserialize(String raw) {
+            this.value = Boolean.parseBoolean(raw.trim());
+        }
+    }
+
+    public static class IntSetting extends Setting {
+        public int value;
+        public final int defaultValue;
+        public final int min;
+        public final int max;
+        public final int step;
+
+        public IntSetting(String name, int defaultValue, int min, int max, int step) {
+            super(name);
+            this.value = defaultValue;
+            this.defaultValue = defaultValue;
+            this.min = min;
+            this.max = max;
+            this.step = Math.max(1, step);
+        }
+
+        @Override
+        public String valueLabel() {
+            return Integer.toString(value);
+        }
+
+        public void setFromRatio(double ratio) {
+            double clamped = Math.max(0.0, Math.min(1.0, ratio));
+            int raw = (int) Math.round(this.min + clamped * (this.max - this.min));
+            int snapped = this.min + (int) Math.round((double) (raw - this.min) / this.step) * this.step;
+            this.value = Math.max(this.min, Math.min(this.max, snapped));
+        }
+
+        public double ratio() {
+            if (this.max <= this.min) return 0.0;
+            return (double) (this.value - this.min) / (double) (this.max - this.min);
+        }
+
+        @Override
+        public void cycle(boolean forward) {
+            int next = forward ? this.value + this.step : this.value - this.step;
+            if (next > this.max) {
+                this.value = this.min;
+            } else if (next < this.min) {
+                this.value = this.max;
+            } else {
+                this.value = next;
+            }
+        }
+
+        @Override
+        public void resetDefault() {
+            this.value = this.defaultValue;
+        }
+
+        @Override
+        public String serialize() {
+            return Integer.toString(value);
+        }
+
+        @Override
+        public void deserialize(String raw) {
+            try {
+                int parsed = Integer.parseInt(raw.trim());
+                this.value = Math.max(this.min, Math.min(this.max, parsed));
+            } catch (NumberFormatException ignored) {
+            }
+        }
+    }
+
+    public static class ConfigManager {
+        private static final Path CONFIG_PATH = FabricLoader.getInstance()
+                .getConfigDir()
+                .resolve("darkclient-config.properties");
+
+        public static void load() {
+            try {
+                if (!Files.exists(CONFIG_PATH)) return;
+                List<String> lines = Files.readAllLines(CONFIG_PATH, StandardCharsets.UTF_8);
+                for (String line : lines) {
+                    if (line == null || !line.contains("=")) continue;
+                    String[] parts = line.split("=", 2);
+                    String key = parts[0].trim();
+                    String val = parts[1].trim();
+
+                    if (key.startsWith("mod.")) {
+                        String modName = key.substring(4);
+                        boolean enabled = Boolean.parseBoolean(val);
+                        for (Module m : Modules.list) {
+                            if (m.name.equalsIgnoreCase(modName) || m.codeName.equalsIgnoreCase(modName)) {
+                                m.enabled = enabled;
+                            }
+                        }
+                    } else if (key.startsWith("bind.")) {
+                        String modName = key.substring(5);
+                        int bind = Integer.parseInt(val);
+                        for (Module m : Modules.list) {
+                            if (m.name.equalsIgnoreCase(modName) || m.codeName.equalsIgnoreCase(modName)) {
+                                m.keybind = bind;
+                            }
+                        }
+                    } else if (key.startsWith("set.")) {
+                        String rest = key.substring(4);
+                        int dot = rest.indexOf('.');
+                        if (dot <= 0) continue;
+                        String modName = rest.substring(0, dot);
+                        String settingName = rest.substring(dot + 1);
+                        for (Module m : Modules.list) {
+                            if (m.name.equalsIgnoreCase(modName) || m.codeName.equalsIgnoreCase(modName)) {
+                                for (Setting s : m.settings) {
+                                    if (s.name.equalsIgnoreCase(settingName)) {
+                                        s.deserialize(val);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (IOException ignored) {
+            }
+        }
+
+        public static void save() {
+            try {
+                Files.createDirectories(CONFIG_PATH.getParent());
+                List<String> lines = new ArrayList<>();
+                lines.add("# DarkClient Configuration, Keybinds & Module Settings");
+                for (Module m : Modules.list) {
+                    lines.add("mod." + m.codeName + "=" + m.enabled);
+                    lines.add("bind." + m.codeName + "=" + m.keybind);
+                    for (Setting s : m.settings) {
+                        lines.add("set." + m.codeName + "." + s.name + "=" + s.serialize());
+                    }
+                }
+                Files.write(CONFIG_PATH, lines, StandardCharsets.UTF_8);
+            } catch (IOException ignored) {
+            }
+        }
     }
 
     public enum Category {
         COMBAT("COMBAT"),
         MISC("MISC"),
+        DONUT("DONUT"),
         BASEFINDING("BASEFINDING"),
         RENDER("RENDER"),
         CLIENT("CLIENT");
@@ -147,361 +416,531 @@ public class DarkClient implements ClientModInitializer {
         public static void init() {
             list.clear();
 
-            // 1. COMBAT (20 ميزة شغالة)
-            list.add(new AutoTotemModule());
-            list.add(new AutoArmorModule());
-            list.add(new ToggleModule("HITBOX", Category.COMBAT, "Renders target hitboxes", true));
-            list.add(new TriggerBotModule());
-            list.add(new SlotSwapModule("SPEAR SWAP", "Swaps to sword or axe in hotbar", Category.COMBAT, "sword", "axe"));
-            list.add(new SlotSwapModule("ELYTRA SWAP", "Swaps chestplate and elytra", Category.COMBAT, "elytra", "chestplate"));
-            list.add(new SlotSwapModule("MACE SWAP", "Swaps to mace in hotbar", Category.COMBAT, "mace", "sword"));
-            list.add(new ItemSwapModule("SHIELD BREAKER", "Switches to axe to break shields", Category.COMBAT, Items.DIAMOND_AXE, Items.NETHERITE_AXE));
-            list.add(new ItemSwapModule("AUTO GAP", "Switches to golden apple in hotbar", Category.COMBAT, Items.ENCHANTED_GOLDEN_APPLE, Items.GOLDEN_APPLE));
-            list.add(new ItemSwapModule("AUTO CRYSTAL", "Switches to end crystal in hotbar", Category.COMBAT, Items.END_CRYSTAL, Items.END_CRYSTAL));
-            list.add(new ItemSwapModule("USE ANCHOR", "Switches to respawn anchor in hotbar", Category.COMBAT, Items.RESPAWN_ANCHOR, Items.GLOWSTONE));
-            list.add(new ItemSwapModule("AUTO BOW", "Switches to bow in hotbar", Category.COMBAT, Items.BOW, Items.CROSSBOW));
-            list.add(new ItemSwapModule("AUTO CROSSBOW", "Switches to crossbow in hotbar", Category.COMBAT, Items.CROSSBOW, Items.BOW));
-            list.add(new ItemSwapModule("TOTEM OFFHAND", "Keeps totem in offhand slot", Category.COMBAT, Items.TOTEM_OF_UNDYING, Items.TOTEM_OF_UNDYING));
-            list.add(new AimAssistModule());
-            list.add(new CritAssistModule());
-            list.add(new AutoClickerModule());
-            list.add(new ShieldGuardModule());
-            list.add(new TargetStrafeModule());
-            list.add(new HostileAlertModule());
+            // COMBAT
+            list.add(new AutoTotem());
+            list.add(new TriggerBot());
+            list.add(new AutoArmor());
+            list.add(new AutoClicker());
+            list.add(new AimAssist());
+            list.add(new CritJump());
+            list.add(new ShieldGuard());
+            list.add(new AutoBow());
 
-            // 2. MISC (20 ميزة شغالة)
-            list.add(new SprintModule());
-            list.add(new AutoWalkModule());
-            list.add(new AutoMineModule());
-            list.add(new FreecamModule());
-            list.add(new NoFallModule());
-            list.add(new AntiAfkModule());
-            list.add(new StepAssistModule());
-            list.add(new SafeWalkModule());
-            list.add(new AutoEatModule());
-            list.add(new AutoToolModule());
-            list.add(new FastPlaceModule());
-            list.add(new AutoRespawnModule());
-            list.add(new NoSlowdownModule());
-            list.add(new AutoJumpModule());
-            list.add(new SwimBoostModule());
-            list.add(new KeyPearlModule());
-            list.add(new KeyWindChargeModule());
-            list.add(new AutoFireworkModule());
-            list.add(new CoordsAnnounceModule());
-            list.add(new PanicVanishModule());
+            // MISC
+            list.add(new AutoWalk());
+            list.add(new AutoMine());
+            list.add(new Sprint());
+            list.add(new ElytraGlide());
+            list.add(new Step());
+            list.add(new SafeWalk());
+            list.add(new AutoJump());
+            list.add(new NoSlowdown());
+            list.add(new AirJump());
+            list.add(new FastFall());
+            list.add(new BoatFly());
+            list.add(new FastPlace());
 
-            // 3. BASEFINDING (20 ميزة شغالة)
-            list.add(new ToggleModule("STORAGE ESP", Category.BASEFINDING, "Highlights storage block entities", false));
-            list.add(new ToggleModule("CHEST ESP", Category.BASEFINDING, "Highlights chests in loaded chunks", false));
-            list.add(new ToggleModule("SHULKER ESP", Category.BASEFINDING, "Highlights shulker boxes", false));
-            list.add(new ToggleModule("BARREL ESP", Category.BASEFINDING, "Highlights barrels", false));
-            list.add(new ToggleModule("ENDER ESP", Category.BASEFINDING, "Highlights ender chests", false));
-            list.add(new ToggleModule("SPAWNER ESP", Category.BASEFINDING, "Highlights mob spawners", false));
-            list.add(new ToggleModule("FURNACE ESP", Category.BASEFINDING, "Highlights furnaces & hoppers", false));
-            list.add(new ToggleModule("BREWING ESP", Category.BASEFINDING, "Highlights brewing stands", false));
-            list.add(new BlockScanModule("DIAMOND SCAN", "Scans nearby chunks for diamond ore", Items.DIAMOND_ORE, Items.DEEPSLATE_DIAMOND_ORE));
-            list.add(new BlockScanModule("DEBRIS SCAN", "Scans nearby chunks for ancient debris", Items.ANCIENT_DEBRIS, Items.ANCIENT_DEBRIS));
-            list.add(new BlockScanModule("EMERALD SCAN", "Scans nearby chunks for emerald ore", Items.EMERALD_ORE, Items.DEEPSLATE_EMERALD_ORE));
-            list.add(new BlockScanModule("GOLD SCAN", "Scans nearby chunks for gold ore", Items.GOLD_ORE, Items.DEEPSLATE_GOLD_ORE));
-            list.add(new BlockScanModule("IRON SCAN", "Scans nearby chunks for iron ore", Items.IRON_ORE, Items.DEEPSLATE_IRON_ORE));
-            list.add(new BlockScanModule("PORTAL SCAN", "Scans nearby chunks for portals", Items.END_PORTAL_FRAME, Items.OBSIDIAN));
-            list.add(new ChunkBorderModule());
-            list.add(new ChunkCoordModule());
-            list.add(new LightLevelModule());
-            list.add(new EntityChunkModule());
-            list.add(new TileCounterModule());
-            list.add(new BaseRadarModule());
+            // DONUT
+            list.add(new AutoEat());
+            list.add(new AutoLog());
+            list.add(new AntiTrap());
+            list.add(new AntiAfk());
+            list.add(new AutoRespawn());
+            list.add(new PanicDisconnect());
 
-            // 4. RENDER (20 ميزة شغالة)
-            list.add(new ToggleModule("HUD", Category.RENDER, "Shows active modules HUD", true));
-            list.add(new ToggleModule("PLAYER ESP", Category.RENDER, "Boxes around nearby players", true));
-            list.add(new ToggleModule("MOB ESP", Category.RENDER, "Boxes around mobs", false));
-            list.add(new ToggleModule("HOSTILE ESP", Category.RENDER, "Boxes around hostile mobs", false));
-            list.add(new ToggleModule("ITEM ESP", Category.RENDER, "Boxes around dropped items", false));
-            list.add(new ToggleModule("ARROW ESP", Category.RENDER, "Boxes around flying arrows", false));
-            list.add(new ToggleModule("TRACERS", Category.RENDER, "Lines to nearby players", false));
-            list.add(new FullbrightModule());
-            list.add(new EffectModule("NO BLINDNESS", "Clears blindness & darkness", StatusEffects.BLINDNESS));
-            list.add(new EffectModule("NO DARKNESS", "Clears darkness effect", StatusEffects.DARKNESS));
-            list.add(new EffectModule("NO NAUSEA", "Clears nausea effect", StatusEffects.NAUSEA));
-            list.add(new ToggleModule("COORDS HUD", Category.RENDER, "Shows player XYZ coordinates", true));
-            list.add(new ToggleModule("FPS HUD", Category.RENDER, "Shows current FPS counter", true));
-            list.add(new ToggleModule("PING HUD", Category.RENDER, "Shows target/player status HUD", true));
-            list.add(new ToggleModule("ARMOR HUD", Category.RENDER, "Shows equipped armor count", false));
-            list.add(new ToggleModule("ENTITY HUD", Category.RENDER, "Shows nearby entity count", false));
-            list.add(new ToggleModule("BIOME HUD", Category.RENDER, "Shows current biome name", false));
-            list.add(new ToggleModule("TIME HUD", Category.RENDER, "Shows world time of day", false));
-            list.add(new ToggleModule("CHUNK HUD", Category.RENDER, "Shows current chunk X/Z", false));
-            list.add(new ToggleModule("SPEED HUD", Category.RENDER, "Shows horizontal movement speed", false));
+            // BASEFINDING
+            list.add(new StorageEsp());
+            list.add(new OreEsp());
+            list.add(new BrokenEsp());
 
-            // 5. CLIENT (20 ميزة شغالة)
-            list.add(new ToggleModule("AUTO SAVE", Category.CLIENT, "Saves status updates automatically", true));
-            list.add(new ThemeSwitchModule("THEME PURPLE", "Switches accent to purple", 0));
-            list.add(new ThemeSwitchModule("THEME CRIMSON", "Switches accent to crimson", 1));
-            list.add(new ThemeSwitchModule("THEME EMERALD", "Switches accent to emerald", 2));
-            list.add(new ThemeSwitchModule("THEME CYAN", "Switches accent to cyan", 3));
-            list.add(new CompactRowsModule());
-            list.add(new DragSnapModule());
-            list.add(new ResetGuiModule());
-            list.add(new EnableAllCombatModule());
-            list.add(new DisableAllCombatModule());
-            list.add(new EnableAllRenderModule());
-            list.add(new DisableAllRenderModule());
-            list.add(new StatusPulseModule("STATUS PING", "Shows active module count banner", "Active modules"));
-            list.add(new StatusPulseModule("PROFILE A", "Activates Profile A banner", "Profile A loaded"));
-            list.add(new StatusPulseModule("PROFILE B", "Activates Profile B banner", "Profile B loaded"));
-            list.add(new StatusPulseModule("CONFIG SYNC", "Syncs client state banner", "Config synced"));
-            list.add(new KeybindHintModule());
-            list.add(new CommandHintModule());
-            list.add(new ModVersionModule());
-            list.add(new SessionTimerModule());
+            // RENDER
+            list.add(new PlayerEsp());
+            list.add(new MobEsp());
+            list.add(new Tracers());
+            list.add(new Fullbright());
+
+            // CLIENT
+            list.add(new NameProtect());
         }
 
-        public static void tick(MinecraftClient mc) {
+        public static void tick() {
             for (Module m : list) {
-                if (m.enabled) {
-                    m.onTick(mc);
+                if (!m.enabled) continue;
+                try {
+                    m.onTick();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        public static void onWorldLeave() {
+            for (Module m : list) {
+                if (!m.enabled) continue;
+                try {
+                    m.onDisable();
+                } catch (Throwable ignored) {
                 }
             }
         }
 
         public static List<Module> byCategory(Category cat) {
             List<Module> out = new ArrayList<>();
+            String q = searchFilter == null ? "" : searchFilter.trim().toLowerCase();
             for (Module m : list) {
-                if (m.category == cat) {
-                    out.add(m);
+                if (m.category != cat) continue;
+                if (!q.isEmpty()
+                        && !m.name.toLowerCase().contains(q)
+                        && !m.codeName.toLowerCase().contains(q)
+                        && !m.description.toLowerCase().contains(q)) {
+                    continue;
                 }
+                out.add(m);
             }
             return out;
         }
 
-        public static boolean isEnabled(String name) {
+        @SuppressWarnings("unchecked")
+        public static <T extends Module> T get(Class<T> c) {
             for (Module m : list) {
-                if (m.name.equalsIgnoreCase(name)) {
-                    return m.enabled;
-                }
+                if (!c.isInstance(m)) continue;
+                return (T) m;
             }
-            return false;
+            return null;
         }
     }
 
-    public static class PanicVanishModule extends Module {
-        private static final double RADIUS = 12.0;
-
-        public PanicVanishModule() {
-            super("PANIC VANISH", "Disconnects if an invisible player gets near", Category.MISC, false);
-        }
-
-        @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player == null || mc.world == null) return;
-            for (PlayerEntity p : mc.world.getPlayers()) {
-                if (p == mc.player || !p.isAlive()) continue;
-                if (p.isInvisible() && mc.player.distanceTo(p) <= RADIUS) {
-                    this.enabled = false;
-                    mc.world.disconnect();
-                    mc.disconnect(new net.minecraft.client.gui.screen.DisconnectedScreen(
-                            new net.minecraft.client.gui.screen.TitleScreen(),
-                            Text.literal("DarkClient Panic"),
-                            Text.literal("Invisible player detected nearby: " + p.getName().getString())
-                    ));
-                    return;
-                }
-            }
-        }
-    }
-
-    public static class ColumnGui extends Screen {
-        private static final int COL_W = 128;
+    public static class ClickGui extends Screen {
+        private static final int PANEL_W = 104;
+        private static final int HEADER_H = 14;
+        private static final int ROW_H = 13;
+        private static final int SETTING_H = 22;
         private static final int GAP = 6;
-        private static final int HEAD_H = 14;
-        private final Map<Category, Integer> colX = new LinkedHashMap<>();
-        private final Map<Category, Integer> colY = new LinkedHashMap<>();
-        private final Map<Category, Integer> colScroll = new LinkedHashMap<>();
-        private Category dragging;
-        private int dragOffX;
-        private int dragOffY;
 
-        public ColumnGui() {
+        private final Map<Category, int[]> panelPos = new LinkedHashMap<>();
+        private Category draggingCat;
+        private double dragOffsetX;
+        private double dragOffsetY;
+        private Module selectedModule;
+        private Module listeningBindModule;
+        private IntSetting draggingSlider;
+        private boolean searchFocused;
+        private boolean showAllMods;
+        private String hoveredDesc;
+        private int configsBtnX;
+        private int configsBtnY;
+        private int configsBtnW = 68;
+        private int configsBtnH = 14;
+        private int gearX;
+        private int gearY;
+        private int gearSize = 12;
+
+        public ClickGui() {
             super(Text.literal(DarkClient.NAME));
-            resetPositions();
-        }
-
-        public void resetPositions() {
-            int startX = 12;
-            int startY = 34;
             int idx = 0;
             for (Category c : Category.values()) {
-                colX.put(c, startX + idx * (COL_W + GAP));
-                colY.put(c, startY);
-                colScroll.put(c, 0);
+                panelPos.put(c, new int[]{idx * (PANEL_W + GAP), 0});
                 idx++;
             }
         }
 
-        private int rowHeight() {
-            return compactRows ? 9 : 11;
+        private void layoutPanelsIfNeeded() {
+            int count = Category.values().length;
+            int totalW = count * PANEL_W + (count - 1) * GAP;
+            int startX = Math.max(4, (this.width - totalW) / 2);
+            int startY = Math.max(14, (this.height / 2) - 96);
+            int idx = 0;
+            for (Category c : Category.values()) {
+                int[] p = panelPos.get(c);
+                if (p != null && p[1] == 0) {
+                    p[0] = startX + idx * (PANEL_W + GAP);
+                    p[1] = startY;
+                }
+                idx++;
+            }
+
+            this.configsBtnW = 68;
+            this.configsBtnH = 14;
+            this.configsBtnX = Math.max(4, (this.width - this.configsBtnW) / 2);
+            this.configsBtnY = Math.min(this.height - 26, startY + 188);
+
+            this.gearSize = 12;
+            this.gearX = this.width - 22;
+            this.gearY = startY - 14;
         }
 
         @Override
         public void render(DrawContext g, int mx, int my, float delta) {
-            g.fill(0, 0, this.width, this.height, 0xB808080C);
+            try {
+                layoutPanelsIfNeeded();
+                g.fill(0, 0, this.width, this.height, 0x66000000);
+                this.hoveredDesc = null;
 
-            int rh = rowHeight();
-            int maxVisibleRows = Math.max(8, (this.height - 84) / rh);
-            String hoverDesc = null;
+                g.fill(4, 3, 212, 15, Theme.PANEL_BG);
+                g.drawBorder(4, 3, 208, 12, Theme.BORDER);
+                g.drawText(this.textRenderer, DarkClient.NAME + " | يسار: تشغيل | يمين: إعدادات", 8, 6, Theme.TEXT_BRIGHT, false);
 
-            for (Category c : Category.values()) {
-                int x = colX.get(c);
-                int y = colY.get(c);
-                List<Module> mods = Modules.byCategory(c);
-                int maxScroll = Math.max(0, mods.size() - maxVisibleRows);
-                int scroll = Math.min(colScroll.get(c), maxScroll);
-                colScroll.put(c, scroll);
+                int sbW = 136;
+                int sbH = 13;
+                int sbX = this.width - sbW - 4;
+                int sbY = 3;
+                g.fill(sbX, sbY, sbX + sbW, sbY + sbH, Theme.PANEL_BG);
+                g.drawBorder(sbX, sbY, sbW, sbH, searchFocused ? Theme.ACCENT_WHITE : Theme.BORDER);
+                String sbText = searchFilter.isEmpty() ? (searchFocused ? "_" : "بحث عربي / انجليزي...") : searchFilter + (searchFocused ? "_" : "");
+                g.drawText(this.textRenderer, sbText, sbX + 5, sbY + 3, searchFilter.isEmpty() ? Theme.TEXT_DIM : Theme.TEXT_BRIGHT, false);
 
-                int shownCount = Math.min(mods.size(), maxVisibleRows);
-                int totalH = HEAD_H + shownCount * rh + 2;
+                for (Category c : Category.values()) {
+                    int[] pos = panelPos.get(c);
+                    int px = pos[0];
+                    int py = pos[1];
+                    List<Module> mods = Modules.byCategory(c);
+                    int bodyH = Math.max(1, mods.size()) * ROW_H + 2;
+                    int totalH = HEADER_H + bodyH;
 
-                g.fill(x, y, x + COL_W, y + totalH, Theme.PANEL);
-                g.fill(x, y, x + COL_W, y + HEAD_H, Theme.HEADER);
-                g.fill(x, y, x + 2, y + HEAD_H, Theme.accent());
-                g.drawText(this.textRenderer, c.title, x + 6, y + 3, Theme.TEXT, false);
-                String cnt = String.valueOf(mods.size());
-                g.drawText(this.textRenderer, cnt, x + COL_W - this.textRenderer.getWidth(cnt) - 14, y + 3, Theme.MUTED, false);
+                    g.fill(px, py, px + PANEL_W, py + totalH, Theme.PANEL_BG);
+                    g.drawBorder(px, py, PANEL_W, totalH, Theme.BORDER);
+                    g.fill(px, py, px + PANEL_W, py + HEADER_H, Theme.HEADER_BG);
+                    g.fill(px, py + HEADER_H - 1, px + PANEL_W, py + HEADER_H, Theme.BORDER);
 
-                int ry = y + HEAD_H + 1;
-                for (int i = scroll; i < scroll + shownCount; i++) {
-                    Module m = mods.get(i);
-                    boolean over = mx >= x && mx <= x + COL_W && my >= ry && my < ry + rh;
-                    if (m.enabled) {
-                        g.fill(x + 1, ry, x + COL_W - 1, ry + rh - 1, Theme.rowOn());
-                        g.fill(x + 1, ry, x + 2, ry + rh - 1, Theme.accent());
-                    } else if (over) {
-                        g.fill(x + 1, ry, x + COL_W - 1, ry + rh - 1, Theme.ROW_HOVER);
+                    g.drawText(this.textRenderer, c.title, px + 14, py + 3, Theme.TEXT_BRIGHT, false);
+                    g.fill(px + PANEL_W - 10, py + 4, px + PANEL_W - 4, py + 10, Theme.ROW_ACTIVE);
+                    g.drawBorder(px + PANEL_W - 10, py + 4, 6, 6, Theme.TEXT_DIM);
+
+                    if (mods.isEmpty()) {
+                        g.drawText(this.textRenderer, "ما فيه نتائج", px + 6, py + HEADER_H + 4, Theme.TEXT_MUTED, false);
+                        continue;
                     }
-                    g.drawText(this.textRenderer, m.name, x + 6, ry + 1, m.enabled ? Theme.TEXT : Theme.MUTED, false);
 
-                    int dotX = x + COL_W - 9;
-                    int dotY = ry + (rh - 4) / 2;
-                    g.fill(dotX, dotY, dotX + 4, dotY + 4, m.enabled ? Theme.dotOn() : Theme.DOT_OFF);
+                    int ry = py + HEADER_H + 1;
+                    for (Module m : mods) {
+                        boolean hovered = mx >= px && mx <= px + PANEL_W && my >= ry && my < ry + ROW_H;
+                        boolean isSelected = selectedModule == m;
+                        int rowColor = hovered ? Theme.ROW_HOVER : (m.enabled ? Theme.ROW_ACTIVE : Theme.ROW_IDLE);
+                        g.fill(px + 1, ry, px + PANEL_W - 1, ry + ROW_H - 1, rowColor);
+                        if (isSelected) {
+                            g.drawBorder(px + 1, ry, PANEL_W - 2, ROW_H - 1, Theme.ACCENT_WHITE);
+                        }
 
-                    if (over) {
-                        hoverDesc = m.name + ": " + m.description;
+                        String label = m.name + ((m.keybind > 0) ? " [" + keyName(m.keybind) + "]" : "");
+                        g.drawText(
+                                this.textRenderer,
+                                label,
+                                px + 5,
+                                ry + 3,
+                                m.enabled ? Theme.TEXT_BRIGHT : Theme.TEXT_DIM,
+                                false
+                        );
+
+                        int dotX = px + PANEL_W - 10;
+                        int dotY = ry + 3;
+                        g.fill(dotX, dotY, dotX + 5, dotY + 5, m.enabled ? Theme.ACCENT_WHITE : Theme.ROW_IDLE);
+                        g.drawBorder(dotX, dotY, 5, 5, m.enabled ? Theme.TEXT_BRIGHT : Theme.TEXT_MUTED);
+
+                        if (hovered) {
+                            this.hoveredDesc = m.name + ": " + m.description;
+                        }
+                        ry += ROW_H;
                     }
-                    ry += rh;
                 }
+
+                boolean cfgHovered = mx >= configsBtnX && mx <= configsBtnX + configsBtnW && my >= configsBtnY && my <= configsBtnY + configsBtnH;
+                g.fill(configsBtnX, configsBtnY, configsBtnX + configsBtnW, configsBtnY + configsBtnH, cfgHovered ? Theme.ROW_HOVER : Theme.PANEL_BG);
+                g.drawBorder(configsBtnX, configsBtnY, configsBtnW, configsBtnH, Theme.BORDER);
+                String cfgText = "CONFIGS";
+                g.drawText(this.textRenderer, cfgText, configsBtnX + (configsBtnW - this.textRenderer.getWidth(cfgText)) / 2, configsBtnY + 3, Theme.TEXT_BRIGHT, false);
+                if (cfgHovered) {
+                    this.hoveredDesc = "حفظ الإعدادات الآن أو تبديل العرض";
+                }
+
+                boolean gearHovered = mx >= gearX && mx <= gearX + gearSize && my >= gearY && my <= gearY + gearSize;
+                g.fill(gearX, gearY, gearX + gearSize, gearY + gearSize, gearHovered ? Theme.ROW_HOVER : Theme.PANEL_BG);
+                g.drawBorder(gearX, gearY, gearSize, gearSize, Theme.BORDER);
+                g.drawText(this.textRenderer, "*", gearX + 4, gearY + 2, Theme.TEXT_BRIGHT, false);
+                if (gearHovered) {
+                    this.hoveredDesc = "إعادة ترتيب القوائم وحفظ الكونفيج";
+                }
+
+                if (selectedModule != null) {
+                    renderSettingsPanel(g, mx, my);
+                }
+
+                if (this.hoveredDesc != null) {
+                    int tw = this.textRenderer.getWidth(this.hoveredDesc);
+                    int tx = Math.min(mx + 8, Math.max(4, this.width - tw - 16));
+                    int ty = Math.min(my + 8, Math.max(4, this.height - 20));
+                    g.fill(tx, ty, tx + tw + 8, ty + 14, Theme.PANEL_BG);
+                    g.drawBorder(tx, ty, tw + 8, 14, Theme.BORDER);
+                    g.drawText(this.textRenderer, this.hoveredDesc, tx + 4, ty + 3, Theme.TEXT_BRIGHT, false);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        private int rowsCountForSelected() {
+            if (selectedModule == null) return 0;
+            return selectedModule.settings.size() + 2;
+        }
+
+        private int[] settingsBoxBounds() {
+            int w = 212;
+            int h = HEADER_H + rowsCountForSelected() * SETTING_H + 6;
+            int x = Math.max(16, this.width - w - 16);
+            int y = 44;
+            return new int[]{x, y, w, h};
+        }
+
+        private int[] sliderTrackBounds(int sx, int sw, int ry) {
+            int tx = sx + 8;
+            int ty = ry + 13;
+            int tw = sw - 16;
+            int th = 5;
+            return new int[]{tx, ty, tw, th};
+        }
+
+        private void renderSettingsPanel(DrawContext g, int mx, int my) {
+            int[] b = settingsBoxBounds();
+            int sx = b[0];
+            int sy = b[1];
+            int sw = b[2];
+            int sh = b[3];
+
+            g.fill(sx, sy, sx + sw, sy + sh, Theme.PANEL_BG);
+            g.drawBorder(sx, sy, sw, sh, Theme.BORDER);
+            g.fill(sx, sy, sx + sw, sy + HEADER_H, Theme.HEADER_BG);
+            g.drawText(this.textRenderer, "إعدادات " + selectedModule.name, sx + 6, sy + 3, Theme.TEXT_BRIGHT, false);
+            g.drawText(this.textRenderer, "X", sx + sw - 12, sy + 3, Theme.TEXT_DIM, false);
+
+            int ry = sy + HEADER_H + 3;
+
+            for (Setting s : selectedModule.settings) {
+                boolean hovered = mx >= sx + 2 && mx <= sx + sw - 2 && my >= ry && my < ry + SETTING_H;
+                g.fill(sx + 2, ry, sx + sw - 2, ry + SETTING_H - 1, hovered ? Theme.ROW_HOVER : Theme.ROW_IDLE);
+                g.drawText(this.textRenderer, s.name, sx + 8, ry + 3, Theme.TEXT_DIM, false);
+                String val = s.valueLabel();
+                g.drawText(this.textRenderer, val, sx + sw - this.textRenderer.getWidth(val) - 8, ry + 3, Theme.ACCENT_WHITE, false);
+
+                if (s instanceof IntSetting is) {
+                    int[] tr = sliderTrackBounds(sx, sw, ry);
+                    g.fill(tr[0], tr[1], tr[0] + tr[2], tr[1] + tr[3], Theme.ROW_IDLE);
+                    g.drawBorder(tr[0], tr[1], tr[2], tr[3], Theme.BORDER);
+                    int fillW = (int) Math.round(tr[2] * is.ratio());
+                    g.fill(tr[0], tr[1], tr[0] + fillW, tr[1] + tr[3], Theme.ACCENT_WHITE);
+                }
+
+                if (hovered) {
+                    this.hoveredDesc = (s instanceof IntSetting) ? "اسحب الشريط أو اضغط يمين/يسار" : "اضغط للتبديل بين شغال وطافي";
+                }
+                ry += SETTING_H;
             }
 
-            int btnW = 74;
-            int btnH = 14;
-            int bxBtn = this.width / 2 - btnW / 2;
-            int byBtn = this.height - 24;
-            g.fill(bxBtn, byBtn, bxBtn + btnW, byBtn + btnH, Theme.HEADER);
-            g.fill(bxBtn, byBtn, bxBtn + btnW, byBtn + 1, Theme.accent());
-            g.drawText(this.textRenderer, "CONFIGS", bxBtn + 17, byBtn + 4, Theme.TEXT, false);
-
-            if (!statusBanner.isEmpty()) {
-                int sw = this.textRenderer.getWidth(statusBanner);
-                g.fill(this.width / 2 - sw / 2 - 6, byBtn - 16, this.width / 2 + sw / 2 + 6, byBtn - 4, Theme.PANEL);
-                g.drawText(this.textRenderer, statusBanner, this.width / 2 - sw / 2, byBtn - 14, Theme.accent(), false);
+            boolean bindHovered = mx >= sx + 2 && mx <= sx + sw - 2 && my >= ry && my < ry + SETTING_H;
+            g.fill(sx + 2, ry, sx + sw - 2, ry + SETTING_H - 1, bindHovered ? Theme.ROW_HOVER : Theme.ROW_IDLE);
+            g.drawText(this.textRenderer, "زر الاختصار", sx + 8, ry + 5, Theme.TEXT_DIM, false);
+            String bindLabel = (listeningBindModule == selectedModule) ? "اضغط زر..." : keyName(selectedModule.keybind);
+            g.drawText(this.textRenderer, bindLabel, sx + sw - this.textRenderer.getWidth(bindLabel) - 8, ry + 5, Theme.ACCENT_WHITE, false);
+            if (bindHovered) {
+                this.hoveredDesc = "اضغط لتحديد زر (يمين لمسح الزر)";
             }
+            ry += SETTING_H;
 
-            if (hoverDesc != null) {
-                int tw = this.textRenderer.getWidth(hoverDesc);
-                int bx = Math.min(mx + 8, this.width - tw - 16);
-                int by = Math.min(my + 8, this.height - 18);
-                g.fill(bx, by, bx + tw + 8, by + 13, Theme.HEADER);
-                g.drawText(this.textRenderer, hoverDesc, bx + 4, by + 3, Theme.TEXT, false);
+            boolean resetHovered = mx >= sx + 2 && mx <= sx + sw - 2 && my >= ry && my < ry + SETTING_H;
+            g.fill(sx + 2, ry, sx + sw - 2, ry + SETTING_H - 1, resetHovered ? Theme.ROW_HOVER : Theme.ROW_IDLE);
+            g.drawText(this.textRenderer, "استعادة الافتراضي", sx + 8, ry + 5, Theme.TEXT_BRIGHT, false);
+            if (resetHovered) {
+                this.hoveredDesc = "يرجع إعدادات الميزة للقيم الأصلية";
             }
         }
 
         @Override
-        public boolean mouseScrolled(double mx, double my, double hAmount, double vAmount) {
-            int rh = rowHeight();
-            int maxVisibleRows = Math.max(8, (this.height - 84) / rh);
-            for (Category c : Category.values()) {
-                int x = colX.get(c);
-                int y = colY.get(c);
-                List<Module> mods = Modules.byCategory(c);
-                int shownCount = Math.min(mods.size(), maxVisibleRows);
-                int totalH = HEAD_H + shownCount * rh + 2;
-                if (mx >= x && mx <= x + COL_W && my >= y && my <= y + totalH) {
-                    int maxScroll = Math.max(0, mods.size() - maxVisibleRows);
-                    int cur = colScroll.get(c);
-                    int next = cur - (int) Math.signum(vAmount) * 4;
-                    colScroll.put(c, Math.max(0, Math.min(maxScroll, next)));
+        public boolean charTyped(char chr, int modifiers) {
+            if (searchFocused && chr >= 32) {
+                searchFilter = searchFilter + chr;
+                return true;
+            }
+            return super.charTyped(chr, modifiers);
+        }
+
+        @Override
+        public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+            if (listeningBindModule != null) {
+                if (keyCode == GLFW.GLFW_KEY_ESCAPE || keyCode == GLFW.GLFW_KEY_DELETE || keyCode == GLFW.GLFW_KEY_BACKSPACE) {
+                    listeningBindModule.keybind = GLFW.GLFW_KEY_UNKNOWN;
+                } else {
+                    listeningBindModule.keybind = keyCode;
+                }
+                listeningBindModule = null;
+                ConfigManager.save();
+                return true;
+            }
+
+            if (searchFocused) {
+                if (keyCode == GLFW.GLFW_KEY_BACKSPACE && !searchFilter.isEmpty()) {
+                    searchFilter = searchFilter.substring(0, searchFilter.length() - 1);
+                    return true;
+                }
+                if (keyCode == GLFW.GLFW_KEY_ESCAPE || keyCode == GLFW.GLFW_KEY_ENTER) {
+                    searchFocused = false;
                     return true;
                 }
             }
-            return super.mouseScrolled(mx, my, hAmount, vAmount);
+            return super.keyPressed(keyCode, scanCode, modifiers);
         }
 
         @Override
         public boolean mouseClicked(double mx, double my, int button) {
-            int btnW = 74;
-            int btnH = 14;
-            int bxBtn = this.width / 2 - btnW / 2;
-            int byBtn = this.height - 24;
-            if (mx >= bxBtn && mx <= bxBtn + btnW && my >= byBtn && my <= byBtn + btnH) {
-                int activeCount = 0;
-                for (Module m : Modules.list) {
-                    if (m.enabled) activeCount++;
+            layoutPanelsIfNeeded();
+
+            int sbW = 136;
+            int sbH = 13;
+            int sbX = this.width - sbW - 4;
+            int sbY = 3;
+            if (mx >= sbX && mx <= sbX + sbW && my >= sbY && my <= sbY + sbH) {
+                if (button == 1) {
+                    searchFilter = "";
                 }
-                setStatus("100 Mods Active: " + activeCount + "/" + Modules.list.size());
+                searchFocused = true;
+                listeningBindModule = null;
+                return true;
+            }
+            searchFocused = false;
+
+            if (mx >= configsBtnX && mx <= configsBtnX + configsBtnW && my >= configsBtnY && my <= configsBtnY + configsBtnH) {
+                ConfigManager.save();
+                showAllMods = !showAllMods;
                 return true;
             }
 
-            int rh = rowHeight();
-            int maxVisibleRows = Math.max(8, (this.height - 84) / rh);
-            for (Category c : Category.values()) {
-                int x = colX.get(c);
-                int y = colY.get(c);
-                if (mx >= x && mx <= x + COL_W && my >= y && my <= y + HEAD_H) {
-                    dragging = c;
-                    dragOffX = (int) mx - x;
-                    dragOffY = (int) my - y;
+            if (mx >= gearX && mx <= gearX + gearSize && my >= gearY && my <= gearY + gearSize) {
+                int count = Category.values().length;
+                int totalW = count * PANEL_W + (count - 1) * GAP;
+                int startX = Math.max(4, (this.width - totalW) / 2);
+                int startY = Math.max(14, (this.height / 2) - 96);
+                int idx = 0;
+                for (Category c : Category.values()) {
+                    panelPos.put(c, new int[]{startX + idx * (PANEL_W + GAP), startY});
+                    idx++;
+                }
+                ConfigManager.save();
+                return true;
+            }
+
+            if (selectedModule != null) {
+                int[] b = settingsBoxBounds();
+                int sx = b[0];
+                int sy = b[1];
+                int sw = b[2];
+
+                if (mx >= sx + sw - 16 && mx <= sx + sw && my >= sy && my <= sy + HEADER_H) {
+                    selectedModule = null;
+                    listeningBindModule = null;
                     return true;
                 }
-                List<Module> mods = Modules.byCategory(c);
-                int maxScroll = Math.max(0, mods.size() - maxVisibleRows);
-                int scroll = Math.min(colScroll.get(c), maxScroll);
-                int shownCount = Math.min(mods.size(), maxVisibleRows);
-                int ry = y + HEAD_H + 1;
-                for (int i = scroll; i < scroll + shownCount; i++) {
-                    if (mx >= x && mx <= x + COL_W && my >= ry && my < ry + rh) {
-                        mods.get(i).toggle(MinecraftClient.getInstance());
-                        if (autoSaveEnabled) {
-                            setStatus(mods.get(i).name + (mods.get(i).enabled ? " ON" : " OFF"));
+
+                int ry = sy + HEADER_H + 3;
+                for (Setting s : selectedModule.settings) {
+                    if (mx >= sx + 2 && mx <= sx + sw - 2 && my >= ry && my < ry + SETTING_H) {
+                        if (button == 0 && s instanceof IntSetting is) {
+                            int[] tr = sliderTrackBounds(sx, sw, ry);
+                            is.setFromRatio((mx - tr[0]) / (double) Math.max(1, tr[2]));
+                            draggingSlider = is;
+                        } else {
+                            s.cycle(button == 0);
                         }
+                        ConfigManager.save();
                         return true;
                     }
-                    ry += rh;
+                    ry += SETTING_H;
+                }
+
+                if (mx >= sx + 2 && mx <= sx + sw - 2 && my >= ry && my < ry + SETTING_H) {
+                    if (button == 1) {
+                        selectedModule.keybind = GLFW.GLFW_KEY_UNKNOWN;
+                        listeningBindModule = null;
+                        ConfigManager.save();
+                    } else {
+                        listeningBindModule = selectedModule;
+                    }
+                    return true;
+                }
+                ry += SETTING_H;
+
+                if (mx >= sx + 2 && mx <= sx + sw - 2 && my >= ry && my < ry + SETTING_H) {
+                    for (Setting s : selectedModule.settings) {
+                        s.resetDefault();
+                    }
+                    selectedModule.keybind = GLFW.GLFW_KEY_UNKNOWN;
+                    listeningBindModule = null;
+                    ConfigManager.save();
+                    return true;
+                }
+            }
+
+            for (Category c : Category.values()) {
+                int[] pos = panelPos.get(c);
+                int px = pos[0];
+                int py = pos[1];
+                List<Module> mods = Modules.byCategory(c);
+                int totalH = HEADER_H + Math.max(1, mods.size()) * ROW_H + 2;
+
+                if (button == 0 && mx >= px && mx <= px + PANEL_W && my >= py && my <= py + HEADER_H) {
+                    this.draggingCat = c;
+                    this.dragOffsetX = mx - px;
+                    this.dragOffsetY = my - py;
+                    return true;
+                }
+
+                int ry = py + HEADER_H + 1;
+                for (Module m : mods) {
+                    if (mx >= px && mx <= px + PANEL_W && my >= ry && my < ry + ROW_H && my <= py + totalH) {
+                        if (button == 0) {
+                            m.toggle();
+                            ConfigManager.save();
+                            return true;
+                        } else if (button == 1) {
+                            this.selectedModule = (this.selectedModule == m) ? null : m;
+                            this.listeningBindModule = null;
+                            return true;
+                        } else if (button == 2) {
+                            this.selectedModule = m;
+                            this.listeningBindModule = m;
+                            return true;
+                        }
+                    }
+                    ry += ROW_H;
                 }
             }
             return super.mouseClicked(mx, my, button);
         }
 
         @Override
-        public boolean mouseDragged(double mx, double my, int button, double dx, double dy) {
-            if (dragging != null) {
-                int nx = (int) mx - dragOffX;
-                int ny = (int) my - dragOffY;
-                if (snapDrag) {
-                    nx = Math.round(nx / 8.0f) * 8;
-                    ny = Math.round(ny / 8.0f) * 8;
+        public boolean mouseDragged(double mx, double my, int b, double ddx, double ddy) {
+            if (this.draggingSlider != null && selectedModule != null) {
+                int[] bounds = settingsBoxBounds();
+                int sx = bounds[0];
+                int sy = bounds[1];
+                int sw = bounds[2];
+                int idx = selectedModule.settings.indexOf(this.draggingSlider);
+                if (idx >= 0) {
+                    int ry = sy + HEADER_H + 3 + idx * SETTING_H;
+                    int[] tr = sliderTrackBounds(sx, sw, ry);
+                    this.draggingSlider.setFromRatio((mx - tr[0]) / (double) Math.max(1, tr[2]));
+                    ConfigManager.save();
+                    return true;
                 }
-                colX.put(dragging, nx);
-                colY.put(dragging, ny);
+            }
+            if (this.draggingCat != null) {
+                int[] pos = panelPos.get(this.draggingCat);
+                pos[0] = (int) (mx - this.dragOffsetX);
+                pos[1] = (int) (my - this.dragOffsetY);
                 return true;
             }
-            return super.mouseDragged(mx, my, button, dx, dy);
+            return super.mouseDragged(mx, my, b, ddx, ddy);
         }
 
         @Override
-        public boolean mouseReleased(double mx, double my, int button) {
-            dragging = null;
-            return super.mouseReleased(mx, my, button);
+        public boolean mouseReleased(double mx, double my, int b) {
+            this.draggingCat = null;
+            this.draggingSlider = null;
+            return super.mouseReleased(mx, my, b);
         }
 
         @Override
@@ -512,116 +951,73 @@ public class DarkClient implements ClientModInitializer {
 
     public static class Hud {
         public static void render(DrawContext g, RenderTickCounter tick) {
-            MinecraftClient mc = MinecraftClient.getInstance();
-            if (mc.player == null || mc.options.hudHidden || !Modules.isEnabled("HUD")) {
-                return;
-            }
-            TextRenderer tr = mc.textRenderer;
-            int leftY = 6;
-
-            if (Modules.isEnabled("FPS HUD")) {
-                String line = DarkClient.NAME + " | " + mc.getCurrentFps() + " FPS";
-                leftY = drawLeftTag(g, tr, line, leftY);
-            }
-            if (Modules.isEnabled("COORDS HUD")) {
-                String line = String.format("XYZ: %.0f %.0f %.0f", mc.player.getX(), mc.player.getY(), mc.player.getZ());
-                leftY = drawLeftTag(g, tr, line, leftY);
-            }
-            if (Modules.isEnabled("SPEED HUD")) {
-                double spd = mc.player.getVelocity().horizontalLength() * 20.0;
-                leftY = drawLeftTag(g, tr, String.format("SPD: %.1f b/s", spd), leftY);
-            }
-            if (Modules.isEnabled("CHUNK HUD")) {
-                leftY = drawLeftTag(g, tr, "CHUNK: " + mc.player.getChunkPos().x + ", " + mc.player.getChunkPos().z, leftY);
-            }
-            if (Modules.isEnabled("BIOME HUD") && mc.world != null) {
-                String b = mc.world.getBiome(mc.player.getBlockPos()).getIdAsString();
-                int colon = b.indexOf(':');
-                leftY = drawLeftTag(g, tr, "BIOME: " + (colon >= 0 ? b.substring(colon + 1) : b), leftY);
-            }
-            if (Modules.isEnabled("TIME HUD") && mc.world != null) {
-                leftY = drawLeftTag(g, tr, "TIME: " + (mc.world.getTimeOfDay() % 24000), leftY);
-            }
-            if (Modules.isEnabled("ENTITY HUD") && mc.world != null) {
-                leftY = drawLeftTag(g, tr, "ENTITIES: " + mc.world.getEntities().size(), leftY);
-            }
-            if (Modules.isEnabled("ARMOR HUD")) {
-                int pieces = 0;
-                for (EquipmentSlot slot : new EquipmentSlot[]{EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET}) {
-                    if (!mc.player.getEquippedStack(slot).isEmpty()) pieces++;
+            try {
+                MinecraftClient mc = MinecraftClient.getInstance();
+                if (mc == null || mc.player == null || mc.options.hudHidden) {
+                    return;
                 }
-                leftY = drawLeftTag(g, tr, "ARMOR: " + pieces + "/4", leftY);
-            }
-            if (Modules.isEnabled("PING HUD")) {
-                int enabledCount = 0;
+                TextRenderer tr = mc.textRenderer;
+                NameProtect np = Modules.get(NameProtect.class);
+                String playerTag = (np != null && np.enabled) ? "مخفي" : mc.player.getName().getString();
+                String title = DarkClient.NAME + " [" + playerTag + "]  " + mc.getCurrentFps() + " fps";
+                int tw = tr.getWidth(title);
+
+                g.fill(4, 4, 14 + tw, 17, Theme.PANEL_BG);
+                g.drawBorder(4, 4, 10 + tw, 13, Theme.BORDER);
+                g.drawText(tr, title, 8, 7, Theme.TEXT_BRIGHT, false);
+
+                BlockPos bp = mc.player.getBlockPos();
+                String dir = cardinalDirection(mc.player.getYaw());
+                String coordLine = String.format("المكان: %d, %d, %d [%s]", bp.getX(), bp.getY(), bp.getZ(), dir);
+                int cw = tr.getWidth(coordLine);
+                g.fill(4, 20, 14 + cw, 32, Theme.PANEL_BG);
+                g.drawBorder(4, 20, 10 + cw, 12, Theme.BORDER);
+                g.drawText(tr, coordLine, 8, 23, Theme.TEXT_DIM, false);
+
+                int y = 4;
+                int sw = mc.getWindow().getScaledWidth();
                 for (Module m : Modules.list) {
-                    if (m.enabled) enabledCount++;
+                    if (!m.enabled) continue;
+                    int w = tr.getWidth(m.name);
+                    g.fill(sw - w - 12, y, sw - 2, y + 12, Theme.PANEL_BG);
+                    g.fill(sw - 4, y, sw - 2, y + 12, Theme.ACCENT_WHITE);
+                    g.drawText(tr, m.name, sw - w - 8, y + 2, Theme.TEXT_BRIGHT, false);
+                    y += 13;
                 }
-                drawLeftTag(g, tr, "ACTIVE: " + enabledCount + "/" + Modules.list.size(), leftY);
-            }
-
-            int sw = mc.getWindow().getScaledWidth();
-            int sh = mc.getWindow().getScaledHeight();
-            int y = 6;
-            for (Module m : Modules.list) {
-                if (!m.enabled || m.name.equals("HUD")) continue;
-                if (y + 12 > sh - 12) break;
-                int w = tr.getWidth(m.name);
-                g.fill(sw - w - 10, y, sw - 4, y + 11, Theme.PANEL);
-                g.fill(sw - 6, y, sw - 4, y + 11, Theme.accent());
-                g.drawText(tr, m.name, sw - w - 9, y + 2, Theme.TEXT, false);
-                y += 12;
+            } catch (Throwable ignored) {
             }
         }
 
-        private static int drawLeftTag(DrawContext g, TextRenderer tr, String text, int y) {
-            g.fill(6, y, 12 + tr.getWidth(text), y + 12, Theme.PANEL);
-            g.fill(6, y, 8, y + 12, Theme.accent());
-            g.drawText(tr, text, 11, y + 2, Theme.TEXT, false);
-            return y + 13;
+        private static String cardinalDirection(float yaw) {
+            float norm = ((yaw % 360.0f) + 360.0f) % 360.0f;
+            if (norm >= 315.0f || norm < 45.0f) return "جنوب";
+            if (norm >= 45.0f && norm < 135.0f) return "غرب";
+            if (norm >= 135.0f && norm < 225.0f) return "شمال";
+            return "شرق";
         }
     }
 
     public static class Theme {
-        public static final int PANEL = 0xCC0D0D11;
-        public static final int HEADER = 0xEE171321;
-        public static final int ROW_HOVER = 0x5524242E;
-        public static final int TEXT = 0xFFF3F4F6;
-        public static final int MUTED = 0xFF9CA3AF;
-        public static final int DOT_OFF = 0xFF4B5563;
-
-        public static int accent() {
-            return switch (themeIndex) {
-                case 1 -> 0xFFEF4444;
-                case 2 -> 0xFF10B981;
-                case 3 -> 0xFF06B6D4;
-                default -> 0xFF9B5DE5;
-            };
-        }
-
-        public static int rowOn() {
-            return switch (themeIndex) {
-                case 1 -> 0x885C191E;
-                case 2 -> 0x88144736;
-                case 3 -> 0x88114454;
-                default -> 0x88381E63;
-            };
-        }
-
-        public static int dotOn() {
-            return switch (themeIndex) {
-                case 1 -> 0xFFF87171;
-                case 2 -> 0xFF34D399;
-                case 3 -> 0xFF22D3EE;
-                default -> 0xFFC084FC;
-            };
-        }
+        public static final int PANEL_BG = 0xA809090B;
+        public static final int HEADER_BG = 0xC2121216;
+        public static final int ROW_IDLE = 0x660E0E12;
+        public static final int ROW_HOVER = 0x99222228;
+        public static final int ROW_ACTIVE = 0xB32B2B32;
+        public static final int BORDER = 0x55FFFFFF;
+        public static final int ACCENT_WHITE = 0xE6FFFFFF;
+        public static final int TEXT_BRIGHT = 0xF5FFFFFF;
+        public static final int TEXT_DIM = 0xC8D0D0D8;
+        public static final int TEXT_MUTED = 0x88888E96;
     }
 
     public static class Render {
         private static final RenderPipeline PIPE = RenderPipeline.builder()
-                .withLocation("darkclient/lines")
+                .withLocation(Identifier.of("darkclient", "lines"))
+                .withVertexShader(Identifier.of("minecraft", "core/rendertype_lines"))
+                .withFragmentShader(Identifier.of("minecraft", "core/rendertype_lines"))
+                .withBlend(BlendFunction.TRANSLUCENT)
                 .withDepthTestFunction(DepthTestFunction.NO_DEPTH_TEST)
+                .withVertexFormat(VertexFormats.POSITION_COLOR_NORMAL, VertexFormat.DrawMode.LINES)
                 .build();
         private static final RenderLayer LAYER = RenderLayer.of(
                 "darkclient_lines",
@@ -636,1058 +1032,958 @@ public class DarkClient implements ClientModInitializer {
         );
 
         public static void onWorldRender(WorldRenderContext ctx) {
-            MinecraftClient mc = MinecraftClient.getInstance();
-            if (mc.world == null || mc.player == null) {
-                return;
-            }
-            boolean storage = Modules.isEnabled("STORAGE ESP");
-            boolean chestEsp = Modules.isEnabled("CHEST ESP");
-            boolean shulkerEsp = Modules.isEnabled("SHULKER ESP");
-            boolean barrelEsp = Modules.isEnabled("BARREL ESP");
-            boolean enderEsp = Modules.isEnabled("ENDER ESP");
-            boolean spawnerEsp = Modules.isEnabled("SPAWNER ESP");
-            boolean furnaceEsp = Modules.isEnabled("FURNACE ESP");
-            boolean brewingEsp = Modules.isEnabled("BREWING ESP");
-            boolean chunkBorder = Modules.isEnabled("CHUNK BORDER");
+            try {
+                MinecraftClient mc = MinecraftClient.getInstance();
+                if (mc == null || mc.world == null || mc.player == null) {
+                    return;
+                }
+                StorageEsp storage = Modules.get(StorageEsp.class);
+                OreEsp oreEsp = Modules.get(OreEsp.class);
+                BrokenEsp brokenEsp = Modules.get(BrokenEsp.class);
+                PlayerEsp esp = Modules.get(PlayerEsp.class);
+                MobEsp mobEsp = Modules.get(MobEsp.class);
+                Tracers tracers = Modules.get(Tracers.class);
 
-            boolean playerEsp = Modules.isEnabled("PLAYER ESP");
-            boolean mobEsp = Modules.isEnabled("MOB ESP");
-            boolean hostileEsp = Modules.isEnabled("HOSTILE ESP");
-            boolean itemEsp = Modules.isEnabled("ITEM ESP");
-            boolean arrowEsp = Modules.isEnabled("ARROW ESP");
-            boolean hitbox = Modules.isEnabled("HITBOX");
-            boolean tracers = Modules.isEnabled("TRACERS");
+                boolean sOn = storage != null && storage.enabled;
+                boolean oOn = oreEsp != null && oreEsp.enabled;
+                boolean bOn = brokenEsp != null && brokenEsp.enabled;
+                boolean pOn = esp != null && esp.enabled;
+                boolean mOn = mobEsp != null && mobEsp.enabled;
+                boolean tOn = tracers != null && tracers.enabled;
 
-            boolean anyBlock = storage || chestEsp || shulkerEsp || barrelEsp || enderEsp || spawnerEsp || furnaceEsp || brewingEsp;
-            boolean anyEntity = playerEsp || mobEsp || hostileEsp || itemEsp || arrowEsp || hitbox || tracers;
-            if (!anyBlock && !anyEntity && !chunkBorder) {
-                return;
-            }
+                if (!(sOn || oOn || bOn || pOn || mOn || tOn)) {
+                    return;
+                }
+                MatrixStack m = ctx.matrixStack();
+                VertexConsumerProvider vcp = ctx.consumers();
+                if (m == null || vcp == null || ctx.camera() == null) {
+                    return;
+                }
+                Vec3d cam = ctx.camera().getPos();
+                m.push();
+                m.translate(-cam.x, -cam.y, -cam.z);
+                VertexConsumer vc = vcp.getBuffer(LAYER);
+                Vec3d lineStart = cam.add(mc.player.getRotationVec(1.0f));
 
-            MatrixStack m = ctx.matrixStack();
-            VertexConsumerProvider vcp = ctx.consumers();
-            if (m == null || vcp == null) {
-                return;
-            }
-            Vec3d cam = ctx.camera().getPos();
-            m.push();
-            m.translate(-cam.x, -cam.y, -cam.z);
-            VertexConsumer vc = vcp.getBuffer(LAYER);
-
-            if (chunkBorder) {
-                int cx = mc.player.getChunkPos().x * 16;
-                int cz = mc.player.getChunkPos().z * 16;
-                Box cBox = new Box(cx, mc.player.getY() - 2, cz, cx + 16, mc.player.getY() + 4, cz + 16);
-                VertexRendering.drawBox(m, vc, cBox, 0.2f, 0.9f, 1.0f, 1.0f);
-            }
-
-            if (anyBlock) {
-                int r = Math.min(4, mc.options.getViewDistance().getValue());
-                int cx = mc.player.getChunkPos().x;
-                int cz = mc.player.getChunkPos().z;
-                for (int x = cx - r; x <= cx + r; ++x) {
-                    for (int z = cz - r; z <= cz + r; ++z) {
-                        Chunk c = mc.world.getChunk(x, z, ChunkStatus.FULL, false);
-                        if (!(c instanceof WorldChunk wc)) continue;
-                        for (BlockEntity be : wc.getBlockEntities().values()) {
-                            float[] col = blockColor(be, storage, chestEsp, shulkerEsp, barrelEsp, enderEsp, spawnerEsp, furnaceEsp, brewingEsp);
-                            if (col == null) continue;
-                            VertexRendering.drawBox(m, vc, new Box(be.getPos()), col[0], col[1], col[2], 1.0f);
+                if (sOn) {
+                    int r = Math.min(storage.chunkRadius.value, mc.options.getViewDistance().getValue());
+                    int cx = mc.player.getChunkPos().x;
+                    int cz = mc.player.getChunkPos().z;
+                    for (int x = cx - r; x <= cx + r; ++x) {
+                        for (int z = cz - r; z <= cz + r; ++z) {
+                            Chunk c = mc.world.getChunk(x, z, ChunkStatus.FULL, false);
+                            if (!(c instanceof WorldChunk wc)) continue;
+                            for (BlockEntity be : wc.getBlockEntities().values()) {
+                                float[] col = Render.storageColor(be);
+                                if (col == null) continue;
+                                BlockPos bp = be.getPos();
+                                if (storage.boxes.value) {
+                                    drawBoxCoords(m, vc, new Box(bp), col[0], col[1], col[2], 1.0f);
+                                }
+                                if (storage.tracers.value) {
+                                    drawLine(m, vc, lineStart, Vec3d.ofCenter(bp), col[0], col[1], col[2]);
+                                }
+                            }
                         }
                     }
                 }
-            }
 
-            for (Entity e : mc.world.getEntities()) {
-                if (e == mc.player) continue;
-                if (e instanceof PlayerEntity p) {
-                    if (playerEsp || hitbox) {
-                        VertexRendering.drawBox(m, vc, p.getBoundingBox(), 0.72f, 0.35f, 1.0f, 1.0f);
+                if (oOn) {
+                    for (OreEntry entry : oreEsp.foundOres) {
+                        drawBoxCoords(m, vc, new Box(entry.pos), entry.color[0], entry.color[1], entry.color[2], 1.0f);
                     }
-                    if (tracers) {
-                        Vec3d s = cam.add(mc.player.getRotationVec(1.0f));
-                        Vec3d t = p.getPos().add(0.0, p.getHeight() / 2.0f, 0.0);
-                        Vec3d d = t.subtract(s).normalize();
-                        MatrixStack.Entry en = m.peek();
-                        vc.vertex(en, (float) s.x, (float) s.y, (float) s.z).color(175, 95, 255, 255).normal(en, (float) d.x, (float) d.y, (float) d.z);
-                        vc.vertex(en, (float) t.x, (float) t.y, (float) t.z).color(175, 95, 255, 255).normal(en, (float) d.x, (float) d.y, (float) d.z);
-                    }
-                } else if (hostileEsp && e instanceof HostileEntity h) {
-                    VertexRendering.drawBox(m, vc, h.getBoundingBox(), 1.0f, 0.2f, 0.2f, 1.0f);
-                } else if (mobEsp && e instanceof MobEntity mob) {
-                    VertexRendering.drawBox(m, vc, mob.getBoundingBox(), 1.0f, 0.65f, 0.2f, 1.0f);
-                } else if (itemEsp && e instanceof ItemEntity item) {
-                    VertexRendering.drawBox(m, vc, item.getBoundingBox(), 0.2f, 1.0f, 0.5f, 1.0f);
-                } else if (arrowEsp && e instanceof ArrowEntity arr) {
-                    VertexRendering.drawBox(m, vc, arr.getBoundingBox(), 1.0f, 1.0f, 0.2f, 1.0f);
                 }
-            }
 
-            m.pop();
-            if (vcp instanceof VertexConsumerProvider.Immediate imm) {
-                imm.draw(LAYER);
+                if (bOn) {
+                    for (Box box : brokenEsp.detectedBoxes) {
+                        drawBoxCoords(m, vc, box, 1.0f, 0.85f, 0.1f, 1.0f);
+                    }
+                }
+
+                for (Entity e : mc.world.getEntities()) {
+                    if (e == null || e == mc.player) continue;
+                    if (e instanceof PlayerEntity p) {
+                        if (pOn) {
+                            drawBoxCoords(m, vc, p.getBoundingBox(), 1.0f, 0.1f, 0.15f, 1.0f);
+                        }
+                        if (tOn && tracers.players.value) {
+                            Vec3d t = p.getPos().add(0.0, p.getHeight() / 2.0f, 0.0);
+                            drawLine(m, vc, lineStart, t, 1.0f, 0.12f, 0.16f);
+                        }
+                    } else if (e instanceof HostileEntity mob) {
+                        if (mOn) {
+                            drawBoxCoords(m, vc, mob.getBoundingBox(), 1.0f, 0.65f, 0.0f, 1.0f);
+                        }
+                        if (tOn && tracers.hostiles.value) {
+                            Vec3d t = mob.getPos().add(0.0, mob.getHeight() / 2.0f, 0.0);
+                            drawLine(m, vc, lineStart, t, 1.0f, 0.65f, 0.0f);
+                        }
+                    }
+                }
+
+                m.pop();
+                if (vcp instanceof VertexConsumerProvider.Immediate imm) {
+                    imm.draw(LAYER);
+                }
+            } catch (Throwable ignored) {
             }
         }
 
-        private static float[] blockColor(BlockEntity be, boolean storage, boolean chest, boolean shulker, boolean barrel, boolean ender, boolean spawner, boolean furnace, boolean brewing) {
-            if ((storage || chest) && be instanceof ChestBlockEntity) return new float[]{1.0f, 0.2f, 0.2f};
-            if ((storage || barrel) && be instanceof BarrelBlockEntity) return new float[]{1.0f, 0.65f, 0.1f};
-            if ((storage || ender) && be instanceof EnderChestBlockEntity) return new float[]{0.7f, 0.2f, 1.0f};
-            if ((storage || shulker) && be instanceof ShulkerBoxBlockEntity) return new float[]{0.8f, 0.45f, 0.2f};
-            if (spawner && be instanceof MobSpawnerBlockEntity) return new float[]{1.0f, 0.3f, 0.8f};
-            if (furnace && (be instanceof FurnaceBlockEntity || be instanceof HopperBlockEntity)) return new float[]{0.6f, 0.6f, 0.6f};
-            if (brewing && be instanceof BrewingStandBlockEntity) return new float[]{0.3f, 0.8f, 1.0f};
+        private static void drawBoxCoords(MatrixStack m, VertexConsumer vc, Box box, float r, float g, float b, float a) {
+            VertexRendering.drawBox(m, vc, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ, r, g, b, a);
+        }
+
+        private static void drawLine(MatrixStack m, VertexConsumer vc, Vec3d s, Vec3d t, float r, float g, float b) {
+            Vec3d d = t.subtract(s);
+            double len = d.length();
+            if (len < 1e-4) return;
+            Vec3d n = d.multiply(1.0 / len);
+            MatrixStack.Entry en = m.peek();
+            int ir = (int) (r * 255);
+            int ig = (int) (g * 255);
+            int ib = (int) (b * 255);
+            vc.vertex(en, (float) s.x, (float) s.y, (float) s.z).color(ir, ig, ib, 255).normal(en, (float) n.x, (float) n.y, (float) n.z);
+            vc.vertex(en, (float) t.x, (float) t.y, (float) t.z).color(ir, ig, ib, 255).normal(en, (float) n.x, (float) n.y, (float) n.z);
+        }
+
+        private static float[] storageColor(BlockEntity be) {
+            if (be instanceof ChestBlockEntity) return new float[]{1.0f, 0.15f, 0.15f};
+            if (be instanceof BarrelBlockEntity) return new float[]{1.0f, 0.6f, 0.1f};
+            if (be instanceof EnderChestBlockEntity) return new float[]{0.7f, 0.2f, 1.0f};
+            if (be instanceof ShulkerBoxBlockEntity) return new float[]{0.7f, 0.45f, 0.2f};
+            if (be instanceof BeaconBlockEntity) return new float[]{0.1f, 0.95f, 0.95f};
+            if (be instanceof BrewingStandBlockEntity) return new float[]{1.0f, 0.4f, 0.8f};
+            if (be instanceof FurnaceBlockEntity || be instanceof HopperBlockEntity) return new float[]{0.6f, 0.6f, 0.6f};
+            if (be instanceof DispenserBlockEntity || be instanceof DropperBlockEntity) return new float[]{0.5f, 0.7f, 0.9f};
             return null;
         }
     }
 
-    public static class SlotSwapModule extends Module {
-        private final String a;
-        private final String b;
+    public static class OreEntry {
+        public final BlockPos pos;
+        public final float[] color;
 
-        public SlotSwapModule(String name, String desc, Category cat, String a, String b) {
-            super(name, desc, cat, false);
-            this.a = a;
-            this.b = b;
-        }
-
-        @Override
-        public void onEnable(MinecraftClient mc) {
-            if (mc.player == null) return;
-            for (int i = 0; i < 9; i++) {
-                String n = mc.player.getInventory().getStack(i).getItem().toString().toLowerCase();
-                if (n.contains(a) || n.contains(b)) {
-                    mc.player.getInventory().selectedSlot = i;
-                    break;
-                }
-            }
-            this.enabled = false;
+        public OreEntry(BlockPos pos, float[] color) {
+            this.pos = pos;
+            this.color = color;
         }
     }
 
-    public static class ItemSwapModule extends Module {
-        private final Item primary;
-        private final Item secondary;
+    public static class OreEsp extends Module {
+        public final IntSetting radius = new IntSetting("المدى", 16, 8, 28, 4);
+        public final IntSetting maxBoxes = new IntSetting("أقصى عدد", 140, 40, 260, 20);
+        public final List<OreEntry> foundOres = new ArrayList<>();
 
-        public ItemSwapModule(String name, String desc, Category cat, Item primary, Item secondary) {
-            super(name, desc, cat, false);
-            this.primary = primary;
-            this.secondary = secondary;
+        public OreEsp() {
+            super("كشف المعادن", "OreEsp", "يطلع لك الألماس والذهب والحديد والديبري حولك", Category.BASEFINDING);
+            addSetting(radius);
+            addSetting(maxBoxes);
         }
 
         @Override
-        public void onTick(MinecraftClient mc) {
+        public void onDisable() {
+            foundOres.clear();
+        }
+
+        @Override
+        public void onTick() {
+            if (mc.player == null || mc.world == null || globalTick % 20 != 0) return;
+            List<OreEntry> out = new ArrayList<>();
+            BlockPos origin = mc.player.getBlockPos();
+            int r = radius.value;
+            int minY = Math.max(mc.world.getBottomY() + 1, origin.getY() - 24);
+            int maxY = Math.min(mc.world.getTopY(Heightmap.Type.WORLD_SURFACE, origin.getX(), origin.getZ()) - 2, origin.getY() + 16);
+
+            BlockPos.Mutable pos = new BlockPos.Mutable();
+            for (int x = origin.getX() - r; x <= origin.getX() + r; x++) {
+                for (int z = origin.getZ() - r; z <= origin.getZ() + r; z++) {
+                    for (int y = minY; y <= maxY; y++) {
+                        pos.set(x, y, z);
+                        Block b = mc.world.getBlockState(pos).getBlock();
+                        float[] col = oreColor(b);
+                        if (col != null) {
+                            out.add(new OreEntry(pos.toImmutable(), col));
+                            if (out.size() >= maxBoxes.value) {
+                                foundOres.clear();
+                                foundOres.addAll(out);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            foundOres.clear();
+            foundOres.addAll(out);
+        }
+
+        private float[] oreColor(Block b) {
+            if (b == Blocks.DIAMOND_ORE || b == Blocks.DEEPSLATE_DIAMOND_ORE) return new float[]{0.1f, 0.9f, 1.0f};
+            if (b == Blocks.EMERALD_ORE || b == Blocks.DEEPSLATE_EMERALD_ORE) return new float[]{0.1f, 0.95f, 0.35f};
+            if (b == Blocks.ANCIENT_DEBRIS) return new float[]{0.95f, 0.25f, 0.55f};
+            if (b == Blocks.GOLD_ORE || b == Blocks.DEEPSLATE_GOLD_ORE) return new float[]{1.0f, 0.8f, 0.1f};
+            if (b == Blocks.IRON_ORE || b == Blocks.DEEPSLATE_IRON_ORE) return new float[]{0.8f, 0.72f, 0.65f};
+            return null;
+        }
+    }
+
+    public static class StorageEsp extends Module {
+        public final BoolSetting boxes = new BoolSetting("مربعات", true);
+        public final BoolSetting tracers = new BoolSetting("خطوط", true);
+        public final IntSetting chunkRadius = new IntSetting("مدى الشنكات", 4, 1, 6, 1);
+
+        public StorageEsp() {
+            super("كشف الصناديق", "StorageEsp", "مربعات وخطوط على الصناديق والشلكرات والبيكون", Category.BASEFINDING);
+            addSetting(boxes);
+            addSetting(tracers);
+            addSetting(chunkRadius);
+        }
+    }
+
+    public static class BrokenEsp extends Module {
+        public final IntSetting radius = new IntSetting("المدى", 16, 8, 28, 4);
+        public final IntSetting depthBelow = new IntSetting("العمق تحتك", 28, 12, 48, 4);
+        public final IntSetting minSolidWalls = new IntSetting("جدران صلبة", 4, 3, 5, 1);
+
+        public final List<Box> detectedBoxes = new ArrayList<>();
+        private int tickCounter;
+
+        public BrokenEsp() {
+            super("كشف المكسور", "BrokenEsp", "يحدد الأماكن المحفورة والمكسرة تحتك وحولك", Category.BASEFINDING);
+            addSetting(radius);
+            addSetting(depthBelow);
+            addSetting(minSolidWalls);
+        }
+
+        @Override
+        public void onDisable() {
+            detectedBoxes.clear();
+        }
+
+        @Override
+        public void onTick() {
+            if (mc.player == null || mc.world == null) return;
+            tickCounter++;
+            if (tickCounter % 15 != 0) return;
+
+            List<Box> found = new ArrayList<>();
+            BlockPos origin = mc.player.getBlockPos();
+            int r = radius.value;
+            int minY = Math.max(mc.world.getBottomY() + 1, origin.getY() - depthBelow.value);
+            int maxY = Math.min(mc.world.getTopY(Heightmap.Type.WORLD_SURFACE, origin.getX(), origin.getZ()) - 2, origin.getY() + 4);
+
+            BlockPos.Mutable pos = new BlockPos.Mutable();
+            for (int x = origin.getX() - r; x <= origin.getX() + r; x += 2) {
+                for (int z = origin.getZ() - r; z <= origin.getZ() + r; z += 2) {
+                    for (int y = minY; y <= maxY; y += 2) {
+                        pos.set(x, y, z);
+                        if (!mc.world.getBlockState(pos).isAir()) continue;
+
+                        int solid = 0;
+                        if (isSolidGround(mc.world.getBlockState(pos.north()))) solid++;
+                        if (isSolidGround(mc.world.getBlockState(pos.south()))) solid++;
+                        if (isSolidGround(mc.world.getBlockState(pos.east()))) solid++;
+                        if (isSolidGround(mc.world.getBlockState(pos.west()))) solid++;
+                        if (isSolidGround(mc.world.getBlockState(pos.up()))) solid++;
+                        if (isSolidGround(mc.world.getBlockState(pos.down()))) solid++;
+
+                        if (solid >= minSolidWalls.value) {
+                            found.add(new Box(x, y, z, x + 2.0, y + 2.0, z + 2.0));
+                            if (found.size() >= 180) {
+                                detectedBoxes.clear();
+                                detectedBoxes.addAll(found);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            detectedBoxes.clear();
+            detectedBoxes.addAll(found);
+        }
+
+        private boolean isSolidGround(BlockState s) {
+            return s != null && !s.isAir() && s.isOpaque() && !s.isOf(Blocks.BEDROCK);
+        }
+    }
+
+    public static class PlayerEsp extends Module {
+        public PlayerEsp() { super("كشف اللاعبين", "PlayerEsp", "يطلع مربعات على اللاعبين ورا الجدران", Category.RENDER); }
+    }
+
+    public static class MobEsp extends Module {
+        public MobEsp() { super("كشف الوحوش", "MobEsp", "يطلع مربعات على الوحوش ورا الجدران", Category.RENDER); }
+    }
+
+    public static class Tracers extends Module {
+        public final BoolSetting players = new BoolSetting("اللاعبين", true);
+        public final BoolSetting hostiles = new BoolSetting("الوحوش", false);
+
+        public Tracers() {
+            super("خطوط التتبع", "Tracers", "خطوط منك إلى اللاعبين أو الوحوش", Category.RENDER);
+            addSetting(players);
+            addSetting(hostiles);
+        }
+    }
+
+    public static class Fullbright extends Module {
+        public Fullbright() { super("إضاءة كاملة", "Fullbright", "تشوف واضح في الظلام", Category.RENDER); }
+
+        @Override
+        public void onTick() {
             if (mc.player == null) return;
-            for (int i = 0; i < 9; i++) {
-                Item it = mc.player.getInventory().getStack(i).getItem();
-                if (it == primary || it == secondary) {
-                    mc.player.getInventory().selectedSlot = i;
+            mc.player.addStatusEffect(new StatusEffectInstance(StatusEffects.NIGHT_VISION, 500, 0, false, false, false));
+        }
+
+        @Override
+        public void onDisable() {
+            if (mc.player != null) mc.player.removeStatusEffect(StatusEffects.NIGHT_VISION);
+        }
+    }
+
+    public static class BoatFly extends Module {
+        public final IntSetting speedPercent = new IntSetting("سرعة الصعود %", 45, 15, 85, 5);
+        public final IntSetting moveBoost = new IntSetting("زيادة الحركة %", 120, 100, 180, 10);
+
+        public BoatFly() {
+            super("طيران القارب", "BoatFly", "طير وتحكم بالارتفاع وأنت راكب قارب", Category.MISC);
+            addSetting(speedPercent);
+            addSetting(moveBoost);
+        }
+
+        @Override
+        public void onTick() {
+            ClientPlayerEntity player = mc.player;
+            if (player == null || mc.world == null) return;
+            Entity vehicle = player.getVehicle();
+            if (!(vehicle instanceof AbstractBoatEntity)) return;
+            Vec3d vel = vehicle.getVelocity();
+            double up = speedPercent.value / 100.0;
+            double boost = moveBoost.value / 100.0;
+            double vy = 0.0;
+            if (mc.options.jumpKey.isPressed()) vy = up;
+            else if (mc.options.sneakKey.isPressed()) vy = -up * 0.75;
+            vehicle.setVelocity(vel.x * boost, vy, vel.z * boost);
+            vehicle.fallDistance = 0.0f;
+            player.fallDistance = 0.0f;
+        }
+    }
+
+    public static class Sprint extends Module {
+        public Sprint() { super("سباق تلقائي", "Sprint", "يركض لحاله أول ما تمشي لقدام", Category.MISC); }
+
+        @Override
+        public void onTick() {
+            ClientPlayerEntity player = mc.player;
+            if (player == null) return;
+            if (player.forwardSpeed > 0 && !player.horizontalCollision && !player.isSneaking()) {
+                player.setSprinting(true);
+            }
+        }
+    }
+
+    public static class AutoWalk extends Module {
+        public AutoWalk() { super("مشي لحاله", "AutoWalk", "يمشي لقدام لحاله بدون ما تضغط W", Category.MISC); }
+
+        @Override
+        public void onTick() {
+            if (mc.options != null && mc.options.forwardKey != null) mc.options.forwardKey.setPressed(true);
+        }
+
+        @Override
+        public void onDisable() {
+            if (mc.options != null && mc.options.forwardKey != null) mc.options.forwardKey.setPressed(false);
+        }
+    }
+
+    public static class AutoMine extends Module {
+        public final IntSetting reach = new IntSetting("المدى", 4, 3, 5, 1);
+        public final BoolSetting includeBelow = new BoolSetting("كسر تحتك", false);
+        private BlockPos currentTarget;
+
+        public AutoMine() {
+            super("تكسير تلقائي", "AutoMine", "يكسر البلوكات قدامك وحولك باستمرار بدون توقف", Category.MISC);
+            addSetting(reach);
+            addSetting(includeBelow);
+        }
+
+        @Override
+        public void onEnable() {
+            currentTarget = null;
+        }
+
+        @Override
+        public void onDisable() {
+            currentTarget = null;
+            if (mc != null && mc.interactionManager != null) {
+                mc.interactionManager.cancelBlockBreaking();
+            }
+        }
+
+        @Override
+        public void onTick() {
+            ClientPlayerEntity player = mc.player;
+            if (player == null || mc.world == null || mc.interactionManager == null) return;
+            if (mc.currentScreen != null) return;
+
+            BlockPos candidate = pickTargetBlock(player);
+            if (candidate == null) {
+                if (currentTarget != null) {
+                    mc.interactionManager.cancelBlockBreaking();
+                    currentTarget = null;
+                }
+                return;
+            }
+
+            if (!candidate.equals(currentTarget)) {
+                mc.interactionManager.cancelBlockBreaking();
+                currentTarget = candidate.toImmutable();
+            }
+
+            Direction side = Direction.getFacing(
+                    player.getX() - (currentTarget.getX() + 0.5),
+                    player.getEyeY() - (currentTarget.getY() + 0.5),
+                    player.getZ() - (currentTarget.getZ() + 0.5)
+            );
+            mc.interactionManager.updateBlockBreakingProgress(currentTarget, side);
+            player.swingHand(Hand.MAIN_HAND);
+        }
+
+        private BlockPos pickTargetBlock(ClientPlayerEntity player) {
+            double maxDist = reach.value + 0.5;
+            if (mc.crosshairTarget != null && mc.crosshairTarget.getType() == HitResult.Type.BLOCK) {
+                BlockHitResult bhr = (BlockHitResult) mc.crosshairTarget;
+                BlockPos hitPos = bhr.getBlockPos();
+                if (isBreakable(hitPos) && player.getEyePos().distanceTo(Vec3d.ofCenter(hitPos)) <= maxDist) {
+                    return hitPos;
+                }
+            }
+
+            if (currentTarget != null && isBreakable(currentTarget)
+                    && player.getEyePos().distanceTo(Vec3d.ofCenter(currentTarget)) <= maxDist) {
+                return currentTarget;
+            }
+
+            BlockPos origin = player.getBlockPos();
+            int r = reach.value;
+            int minY = includeBelow.value ? -1 : 0;
+            int maxY = 2;
+
+            BlockPos bestPos = null;
+            double bestScore = Double.MAX_VALUE;
+            Vec3d look = player.getRotationVec(1.0f).normalize();
+            Vec3d eye = player.getEyePos();
+
+            BlockPos.Mutable pos = new BlockPos.Mutable();
+            for (int dx = -r; dx <= r; dx++) {
+                for (int dz = -r; dz <= r; dz++) {
+                    for (int dy = minY; dy <= maxY; dy++) {
+                        pos.set(origin.getX() + dx, origin.getY() + dy, origin.getZ() + dz);
+                        if (!isBreakable(pos)) continue;
+
+                        Vec3d center = Vec3d.ofCenter(pos);
+                        double dist = eye.distanceTo(center);
+                        if (dist > maxDist) continue;
+
+                        Vec3d toBlock = center.subtract(eye).normalize();
+                        double align = look.dotProduct(toBlock);
+                        double score = dist - (align * 1.6);
+                        if (score < bestScore) {
+                            bestScore = score;
+                            bestPos = pos.toImmutable();
+                        }
+                    }
+                }
+            }
+            return bestPos;
+        }
+
+        private boolean isBreakable(BlockPos pos) {
+            if (mc.world == null || pos == null) return false;
+            BlockState state = mc.world.getBlockState(pos);
+            if (state.isAir() || state.isLiquid()) return false;
+            float hardness = state.getHardness(mc.world, pos);
+            return hardness >= 0.0f;
+        }
+    }
+
+    public static class ElytraGlide extends Module {
+        public ElytraGlide() { super("تحكم الإليترا", "ElytraGlide", "تحكم أسهل بالارتفاع والهبوط مع الإليترا", Category.MISC); }
+
+        @Override
+        public void onTick() {
+            ClientPlayerEntity player = mc.player;
+            if (player == null || !player.isGliding()) return;
+            Vec3d v = player.getVelocity();
+            if (mc.options.jumpKey.isPressed()) {
+                player.setVelocity(v.x, Math.max(v.y, -0.05), v.z);
+            } else if (mc.options.sneakKey.isPressed()) {
+                player.setVelocity(v.x, Math.max(v.y - 0.04, -0.5), v.z);
+            }
+            player.fallDistance = 0.0f;
+        }
+    }
+
+    public static class Step extends Module {
+        public Step() { super("صعود سلس", "Step", "ينقز لحاله لما تصدم بلوك وأنت ماشي", Category.MISC); }
+
+        @Override
+        public void onTick() {
+            ClientPlayerEntity player = mc.player;
+            if (player != null && player.horizontalCollision && player.isOnGround() && player.forwardSpeed > 0) {
+                player.jump();
+            }
+        }
+    }
+
+    public static class SafeWalk extends Module {
+        public SafeWalk() { super("مشي آمن", "SafeWalk", "ينزل شيفت لحاله عند الحواف عشان ما تطيح", Category.MISC); }
+
+        @Override
+        public void onTick() {
+            ClientPlayerEntity player = mc.player;
+            if (player == null || mc.world == null || mc.options == null) return;
+            boolean edge = player.isOnGround() && mc.world.isAir(player.getBlockPos().down());
+            mc.options.sneakKey.setPressed(edge);
+        }
+
+        @Override
+        public void onDisable() {
+            if (mc.options != null && mc.options.sneakKey != null) mc.options.sneakKey.setPressed(false);
+        }
+    }
+
+    public static class AutoJump extends Module {
+        public AutoJump() { super("نط تلقائي", "AutoJump", "ينط لحاله وأنت تتحرك على الأرض", Category.MISC); }
+
+        @Override
+        public void onTick() {
+            ClientPlayerEntity player = mc.player;
+            if (player != null && player.isOnGround() && (player.forwardSpeed != 0 || player.sidewaysSpeed != 0)) {
+                player.jump();
+            }
+        }
+    }
+
+    public static class NoSlowdown extends Module {
+        public NoSlowdown() { super("عدم تباطؤ", "NoSlowdown", "يحافظ على السبرنت وأنت ماشي لقدام", Category.MISC); }
+
+        @Override
+        public void onTick() {
+            ClientPlayerEntity player = mc.player;
+            if (player != null && player.forwardSpeed > 0) {
+                player.setSprinting(true);
+            }
+        }
+    }
+
+    public static class AirJump extends Module {
+        public AirJump() { super("نط في الهواء", "AirJump", "تقدر تنط مرة ثانية في الهواء بضغط زر النط", Category.MISC); }
+
+        @Override
+        public void onTick() {
+            ClientPlayerEntity player = mc.player;
+            if (player != null && mc.options != null && mc.options.jumpKey.isPressed() && !player.isOnGround() && globalTick % 5 == 0) {
+                player.setVelocity(player.getVelocity().x, 0.42, player.getVelocity().z);
+            }
+        }
+    }
+
+    public static class FastFall extends Module {
+        public FastFall() { super("نزول سريع", "FastFall", "ينزلك أسرع لما تطيح", Category.MISC); }
+
+        @Override
+        public void onTick() {
+            ClientPlayerEntity player = mc.player;
+            if (player != null && !player.isOnGround() && !player.isGliding() && player.getVelocity().y < -0.15) {
+                Vec3d v = player.getVelocity();
+                player.setVelocity(v.x, Math.max(v.y - 0.08, -1.6), v.z);
+            }
+        }
+    }
+
+    public static class TriggerBot extends Module {
+        public final IntSetting rangeTenths = new IntSetting("المدى x0.1", 36, 20, 50, 1);
+        public final BoolSetting hostilesOnly = new BoolSetting("وحوش بس", false);
+        public final BoolSetting smoothAim = new BoolSetting("تصويب ناعم", true);
+
+        public TriggerBot() {
+            super("ضرب تلقائي", "TriggerBot", "يضرب الهدف اللي قدامك أو في مداك أول ما يجهز الضرب", Category.COMBAT);
+            addSetting(rangeTenths);
+            addSetting(hostilesOnly);
+            addSetting(smoothAim);
+        }
+
+        @Override
+        public void onTick() {
+            ClientPlayerEntity player = mc.player;
+            if (player == null || mc.interactionManager == null || mc.world == null) return;
+            if (player.getAttackCooldownProgress(0.5f) < 0.95f) return;
+
+            double maxRange = rangeTenths.value / 10.0;
+            Entity target = null;
+            if (mc.crosshairTarget instanceof EntityHitResult ehr) {
+                target = ehr.getEntity();
+            } else if (smoothAim.value) {
+                double best = maxRange;
+                for (Entity e : mc.world.getEntities()) {
+                    if (!(e instanceof LivingEntity living) || !living.isAlive() || e == player) continue;
+                    if (hostilesOnly.value && !(living instanceof HostileEntity)) continue;
+                    double d = player.distanceTo(e);
+                    if (d <= best) {
+                        best = d;
+                        target = e;
+                    }
+                }
+                if (target != null) {
+                    Vec3d diff = target.getEyePos().subtract(player.getEyePos());
+                    double horiz = Math.sqrt(diff.x * diff.x + diff.z * diff.z);
+                    float yaw = (float) (Math.toDegrees(Math.atan2(diff.z, diff.x)) - 90.0);
+                    float pitch = (float) (-Math.toDegrees(Math.atan2(diff.y, horiz)));
+                    player.setYaw(MathHelper.lerpAngleDegrees(0.35f, player.getYaw(), yaw));
+                    player.setPitch(MathHelper.lerpAngleDegrees(0.35f, player.getPitch(), pitch));
+                }
+            }
+
+            if (target instanceof LivingEntity living && living.isAlive() && living != player) {
+                if (hostilesOnly.value && !(living instanceof HostileEntity)) return;
+                if (player.distanceTo(living) <= maxRange) {
+                    mc.interactionManager.attackEntity(player, target);
+                    player.swingHand(Hand.MAIN_HAND);
+                }
+            }
+        }
+    }
+
+    public static class AutoTotem extends Module {
+        public final IntSetting delayTicks = new IntSetting("تأخير التكات", 1, 0, 6, 1);
+
+        public AutoTotem() {
+            super("توتم تلقائي", "AutoTotem", "يحط التوتم في اليد الثانية لحاله من الشنطة", Category.COMBAT);
+            addSetting(delayTicks);
+        }
+
+        @Override
+        public void onTick() {
+            ClientPlayerEntity player = mc.player;
+            if (player == null || mc.interactionManager == null) return;
+            if (delayTicks.value > 0 && globalTick % delayTicks.value != 0) return;
+            if (player.getOffHandStack().getItem() == Items.TOTEM_OF_UNDYING) return;
+
+            PlayerInventory inv = player.getInventory();
+            for (int i = 0; i < inv.size(); i++) {
+                ItemStack st = inv.getStack(i);
+                if (st.getItem() == Items.TOTEM_OF_UNDYING) {
+                    int slot = i < 9 ? i + 36 : i;
+                    mc.interactionManager.clickSlot(player.currentScreenHandler.syncId, slot, 0, SlotActionType.PICKUP, player);
+                    mc.interactionManager.clickSlot(player.currentScreenHandler.syncId, 45, 0, SlotActionType.PICKUP, player);
                     break;
                 }
             }
         }
     }
 
-    public static class AimAssistModule extends Module {
-        public AimAssistModule() {
-            super("AIM ASSIST", "Smoothly aligns view toward near player", Category.COMBAT, false);
+    public static class AutoArmor extends Module {
+        public AutoArmor() { super("لبس الدروع", "AutoArmor", "يلبسك الدروع الموجودة في الشنطة لحاله", Category.COMBAT); }
+
+        @Override
+        public void onTick() {
+            ClientPlayerEntity player = mc.player;
+            if (player == null || mc.interactionManager == null) return;
+            EquipmentSlot[] slots = {EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET};
+            for (EquipmentSlot slot : slots) {
+                if (!player.getEquippedStack(slot).isEmpty()) continue;
+                PlayerInventory inv = player.getInventory();
+                for (int i = 0; i < 36; i++) {
+                    ItemStack st = inv.getStack(i);
+                    if (st.isEmpty()) continue;
+                    String n = st.getItem().toString().toLowerCase();
+                    boolean match = (slot == EquipmentSlot.HEAD && (n.contains("helmet") || n.contains("cap")))
+                            || (slot == EquipmentSlot.CHEST && (n.contains("chestplate") || n.contains("tunic") || n.contains("elytra")))
+                            || (slot == EquipmentSlot.LEGS && (n.contains("leggings") || n.contains("pants")))
+                            || (slot == EquipmentSlot.FEET && n.contains("boots"));
+                    if (match) {
+                        int srcSlot = i < 9 ? i + 36 : i;
+                        mc.interactionManager.clickSlot(player.currentScreenHandler.syncId, srcSlot, 0, SlotActionType.QUICK_MOVE, player);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    public static class AutoEat extends Module {
+        public final IntSetting foodThreshold = new IntSetting("حد الجوع", 14, 4, 18, 2);
+        private boolean eatingByAutoEat;
+
+        public AutoEat() {
+            super("أكل تلقائي", "AutoEat", "يأكل لحاله إذا نزل الجوع عن الحد اللي تحدده", Category.DONUT);
+            addSetting(foodThreshold);
         }
 
         @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player == null || mc.world == null || mc.currentScreen != null) return;
+        public void onDisable() {
+            if (eatingByAutoEat && mc != null && mc.options != null && mc.options.useKey != null) {
+                mc.options.useKey.setPressed(false);
+            }
+            eatingByAutoEat = false;
+        }
+
+        @Override
+        public void onTick() {
+            ClientPlayerEntity player = mc.player;
+            if (player == null || mc.options == null) return;
+            if (player.getHungerManager().getFoodLevel() <= foodThreshold.value) {
+                ItemStack main = player.getMainHandStack();
+                ItemStack off = player.getOffHandStack();
+                if (main.getComponents().contains(DataComponentTypes.FOOD) || off.getComponents().contains(DataComponentTypes.FOOD)) {
+                    mc.options.useKey.setPressed(true);
+                    eatingByAutoEat = true;
+                    return;
+                }
+                for (int i = 0; i < 9; i++) {
+                    if (player.getInventory().getStack(i).getComponents().contains(DataComponentTypes.FOOD)) {
+                        player.getInventory().selectedSlot = i;
+                        mc.options.useKey.setPressed(true);
+                        eatingByAutoEat = true;
+                        return;
+                    }
+                }
+            }
+            if (eatingByAutoEat) {
+                mc.options.useKey.setPressed(false);
+                eatingByAutoEat = false;
+            }
+        }
+    }
+
+    public static class FastPlace extends Module {
+        public FastPlace() { super("بناء سريع", "FastPlace", "يسرّع الاستخدام بالزر اليمين", Category.MISC); }
+
+        @Override
+        public void onTick() {
+            ClientPlayerEntity player = mc.player;
+            if (player != null && mc.options != null && mc.options.useKey.isPressed() && mc.currentScreen == null) {
+                player.fallDistance = Math.min(player.fallDistance, 2.0f);
+            }
+        }
+    }
+
+    public static class AutoClicker extends Module {
+        public final IntSetting delayTicks = new IntSetting("سرعة الضرب", 8, 4, 20, 1);
+
+        public AutoClicker() {
+            super("كليكر تلقائي", "AutoClicker", "يضرب باليد وأنت ضاغط زر الهجوم", Category.COMBAT);
+            addSetting(delayTicks);
+        }
+
+        @Override
+        public void onTick() {
+            ClientPlayerEntity player = mc.player;
+            if (player == null || mc.options == null || mc.currentScreen != null) return;
+            if (mc.options.attackKey.isPressed() && globalTick % Math.max(1, delayTicks.value) == 0) {
+                player.swingHand(Hand.MAIN_HAND);
+            }
+        }
+    }
+
+    public static class AimAssist extends Module {
+        public final IntSetting range = new IntSetting("المدى", 5, 3, 8, 1);
+
+        public AimAssist() {
+            super("مساعدة التصويب", "AimAssist", "يلف نظرك شوي لأقرب لاعب قريب منك", Category.COMBAT);
+            addSetting(range);
+        }
+
+        @Override
+        public void onTick() {
+            ClientPlayerEntity player = mc.player;
+            if (player == null || mc.world == null || mc.currentScreen != null) return;
             PlayerEntity closest = null;
-            double best = 5.5;
+            double best = range.value;
             for (PlayerEntity p : mc.world.getPlayers()) {
-                if (p == mc.player || !p.isAlive()) continue;
-                double d = mc.player.distanceTo(p);
+                if (p == player || !p.isAlive()) continue;
+                double d = player.distanceTo(p);
                 if (d < best) {
                     best = d;
                     closest = p;
                 }
             }
             if (closest != null) {
-                Vec3d diff = closest.getEyePos().subtract(mc.player.getEyePos());
+                Vec3d diff = closest.getEyePos().subtract(player.getEyePos());
                 double horiz = Math.sqrt(diff.x * diff.x + diff.z * diff.z);
-                float targetYaw = (float) (Math.toDegrees(Math.atan2(diff.z, diff.x)) - 90.0);
-                float targetPitch = (float) (-Math.toDegrees(Math.atan2(diff.y, horiz)));
-                mc.player.setYaw(MathHelper.lerpAngleDegrees(0.25f, mc.player.getYaw(), targetYaw));
-                mc.player.setPitch(MathHelper.lerpAngleDegrees(0.25f, mc.player.getPitch(), targetPitch));
+                float yaw = (float) (Math.toDegrees(Math.atan2(diff.z, diff.x)) - 90.0);
+                float pitch = (float) (-Math.toDegrees(Math.atan2(diff.y, horiz)));
+                player.setYaw(MathHelper.lerpAngleDegrees(0.2f, player.getYaw(), yaw));
+                player.setPitch(MathHelper.lerpAngleDegrees(0.2f, player.getPitch(), pitch));
             }
         }
     }
 
-    public static class CritAssistModule extends Module {
-        public CritAssistModule() {
-            super("CRIT ASSIST", "Jumps when attacking target", Category.COMBAT, false);
-        }
+    public static class CritJump extends Module {
+        public CritJump() { super("نط كريت", "CritJump", "ينط وأنت موجه على هدف عشان يجي كريت", Category.COMBAT); }
 
         @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player != null && mc.player.isOnGround() && mc.crosshairTarget instanceof EntityHitResult ehr && ehr.getEntity() instanceof LivingEntity) {
-                mc.player.jump();
+        public void onTick() {
+            ClientPlayerEntity player = mc.player;
+            if (player != null && player.isOnGround() && mc.crosshairTarget instanceof EntityHitResult ehr && ehr.getEntity() instanceof LivingEntity) {
+                player.jump();
             }
         }
     }
 
-    public static class ShieldGuardModule extends Module {
-        public ShieldGuardModule() {
-            super("SHIELD GUARD", "Uses shield when hostile is close", Category.COMBAT, false);
-        }
+    public static class ShieldGuard extends Module {
+        public ShieldGuard() { super("درع تلقائي", "ShieldGuard", "يرفع الدرع لحاله إذا قرب منك لاعب أو وحش", Category.COMBAT); }
 
         @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player == null || mc.world == null) return;
-            boolean hasShield = mc.player.getOffHandStack().getItem() == Items.SHIELD || mc.player.getMainHandStack().getItem() == Items.SHIELD;
-            boolean danger = false;
+        public void onTick() {
+            ClientPlayerEntity player = mc.player;
+            if (player == null || mc.world == null || mc.options == null) return;
+            boolean shield = player.getOffHandStack().getItem() == Items.SHIELD || player.getMainHandStack().getItem() == Items.SHIELD;
+            boolean near = false;
             for (Entity e : mc.world.getEntities()) {
-                if ((e instanceof HostileEntity || (e instanceof PlayerEntity p && p != mc.player)) && mc.player.distanceTo(e) < 4.5f) {
-                    danger = true;
+                if ((e instanceof HostileEntity || (e instanceof PlayerEntity p && p != player)) && player.distanceTo(e) < 4.5f) {
+                    near = true;
                     break;
                 }
             }
-            mc.options.useKey.setPressed(hasShield && danger);
+            mc.options.useKey.setPressed(shield && near);
         }
 
         @Override
-        public void onDisable(MinecraftClient mc) {
-            mc.options.useKey.setPressed(false);
+        public void onDisable() {
+            if (mc.options != null && mc.options.useKey != null) mc.options.useKey.setPressed(false);
         }
     }
 
-    public static class TargetStrafeModule extends Module {
-        public TargetStrafeModule() {
-            super("TARGET STRAFE", "Strafes around near target", Category.COMBAT, false);
-        }
+    public static class AutoBow extends Module {
+        public AutoBow() { super("قوس تلقائي", "AutoBow", "يطلع القوس من الشريط وأنت ضاغط زر الاستخدام", Category.COMBAT); }
 
         @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player == null || mc.world == null) return;
-            for (PlayerEntity p : mc.world.getPlayers()) {
-                if (p != mc.player && mc.player.distanceTo(p) < 5.0f) {
-                    mc.options.rightKey.setPressed((tickCounter / 15) % 2 == 0);
-                    mc.options.leftKey.setPressed((tickCounter / 15) % 2 != 0);
-                    return;
-                }
-            }
-            mc.options.rightKey.setPressed(false);
-            mc.options.leftKey.setPressed(false);
-        }
-
-        @Override
-        public void onDisable(MinecraftClient mc) {
-            mc.options.rightKey.setPressed(false);
-            mc.options.leftKey.setPressed(false);
-        }
-    }
-
-    public static class HostileAlertModule extends Module {
-        public HostileAlertModule() {
-            super("HOSTILE ALERT", "Alerts when hostile mob is near", Category.COMBAT, false);
-        }
-
-        @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player == null || mc.world == null || tickCounter % 40 != 0) return;
-            for (Entity e : mc.world.getEntities()) {
-                if (e instanceof HostileEntity && mc.player.distanceTo(e) < 10.0f) {
-                    setStatus("Hostile nearby: " + e.getName().getString());
-                    break;
-                }
-            }
-        }
-    }
-
-    public static class TriggerBotModule extends Module {
-        public TriggerBotModule() {
-            super("TRIGGER BOT", "Attacks living target under crosshair", Category.COMBAT, false);
-        }
-
-        @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player == null || mc.interactionManager == null || mc.currentScreen != null) return;
-            if (mc.player.getAttackCooldownProgress(0.5f) < 1.0f) return;
-            if (mc.crosshairTarget instanceof EntityHitResult ehr && ehr.getEntity() instanceof LivingEntity target && target != mc.player) {
-                mc.interactionManager.attackEntity(mc.player, target);
-                mc.player.swingHand(Hand.MAIN_HAND);
-            }
-        }
-    }
-
-    public static class AutoTotemModule extends Module {
-        public AutoTotemModule() {
-            super("AUTO TOTEM", "Moves totem of undying to offhand", Category.COMBAT, false);
-        }
-
-        @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player == null || mc.interactionManager == null) return;
-            if (mc.player.getOffHandStack().getItem() == Items.TOTEM_OF_UNDYING) return;
-            PlayerInventory inv = mc.player.getInventory();
-            for (int i = 0; i < inv.size(); i++) {
-                ItemStack stack = inv.getStack(i);
-                if (stack.getItem() == Items.TOTEM_OF_UNDYING) {
-                    int slot = i < 9 ? i + 36 : i;
-                    mc.interactionManager.clickSlot(mc.player.currentScreenHandler.syncId, slot, 0, SlotActionType.PICKUP, mc.player);
-                    mc.interactionManager.clickSlot(mc.player.currentScreenHandler.syncId, 45, 0, SlotActionType.PICKUP, mc.player);
-                    break;
-                }
-            }
-        }
-    }
-
-    public static class AutoArmorModule extends Module {
-        public AutoArmorModule() {
-            super("AUTO ARMOR", "Equips available armor pieces", Category.COMBAT, false);
-        }
-
-        @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player == null || mc.interactionManager == null || tickCounter % 10 != 0) return;
-            EquipmentSlot[] slots = {EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET};
-            for (int s = 0; s < slots.length; s++) {
-                if (!mc.player.getEquippedStack(slots[s]).isEmpty()) continue;
-                PlayerInventory inv = mc.player.getInventory();
-                for (int i = 0; i < 36; i++) {
-                    ItemStack stack = inv.getStack(i);
-                    if (stack.isEmpty()) continue;
-                    String name = stack.getItem().toString().toLowerCase();
-                    boolean match = (slots[s] == EquipmentSlot.HEAD && (name.contains("helmet") || name.contains("cap")))
-                            || (slots[s] == EquipmentSlot.CHEST && (name.contains("chestplate") || name.contains("tunic") || name.contains("elytra")))
-                            || (slots[s] == EquipmentSlot.LEGS && (name.contains("leggings") || name.contains("pants")))
-                            || (slots[s] == EquipmentSlot.FEET && (name.contains("boots")));
-                    if (match) {
-                        int srcSlot = i < 9 ? i + 36 : i;
-                        mc.interactionManager.clickSlot(mc.player.currentScreenHandler.syncId, srcSlot, 0, SlotActionType.QUICK_MOVE, mc.player);
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    public static class AutoEatModule extends Module {
-        public AutoEatModule() {
-            super("AUTO EAT", "Eats food when hunger is low", Category.MISC, false);
-        }
-
-        @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player == null) return;
-            if (mc.player.getHungerManager().getFoodLevel() <= 14) {
-                for (int i = 0; i < 9; i++) {
-                    ItemStack st = mc.player.getInventory().getStack(i);
-                    if (st.getItem().toString().toLowerCase().contains("beef")
-                            || st.getItem().toString().toLowerCase().contains("pork")
-                            || st.getItem().toString().toLowerCase().contains("bread")
-                            || st.getItem().toString().toLowerCase().contains("apple")
-                            || st.getItem().toString().toLowerCase().contains("carrot")
-                            || st.getItem().toString().toLowerCase().contains("chicken")) {
-                        mc.player.getInventory().selectedSlot = i;
-                        mc.options.useKey.setPressed(true);
-                        return;
-                    }
-                }
-            }
-            mc.options.useKey.setPressed(false);
-        }
-
-        @Override
-        public void onDisable(MinecraftClient mc) {
-            mc.options.useKey.setPressed(false);
-        }
-    }
-
-    public static class AutoToolModule extends Module {
-        public AutoToolModule() {
-            super("AUTO TOOL", "Selects best hotbar item for block", Category.MISC, false);
-        }
-
-        @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player == null || mc.world == null || mc.crosshairTarget == null || mc.crosshairTarget.getType() != HitResult.Type.BLOCK) return;
-            BlockPos pos = BlockPos.ofFloored(mc.crosshairTarget.getPos());
-            var state = mc.world.getBlockState(pos);
-            int bestSlot = -1;
-            float bestSpeed = 1.0f;
+        public void onTick() {
+            ClientPlayerEntity player = mc.player;
+            if (player == null || mc.options == null || !mc.options.useKey.isPressed()) return;
+            if (player.getMainHandStack().getItem() == Items.BOW) return;
             for (int i = 0; i < 9; i++) {
-                float sp = mc.player.getInventory().getStack(i).getMiningSpeedMultiplier(state);
-                if (sp > bestSpeed) {
-                    bestSpeed = sp;
-                    bestSlot = i;
-                }
-            }
-            if (bestSlot >= 0) {
-                mc.player.getInventory().selectedSlot = bestSlot;
-            }
-        }
-    }
-
-    public static class FastPlaceModule extends Module {
-        public FastPlaceModule() {
-            super("FAST PLACE", "Reduces right-click placement delay", Category.MISC, false);
-        }
-
-        @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player != null && mc.options.useKey.isPressed() && tickCounter % 2 == 0 && mc.currentScreen == null) {
-                mc.doItemUse();
-            }
-        }
-    }
-
-    public static class AutoRespawnModule extends Module {
-        public AutoRespawnModule() {
-            super("AUTO RESPAWN", "Respawns automatically on death", Category.MISC, false);
-        }
-
-        @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player != null && mc.player.isDead()) {
-                mc.player.requestRespawn();
-            }
-        }
-    }
-
-    public static class NoSlowdownModule extends Module {
-        public NoSlowdownModule() {
-            super("NO SLOWDOWN", "Keeps sprint while moving", Category.MISC, false);
-        }
-
-        @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player != null && mc.player.input.movementForward > 0) {
-                mc.player.setSprinting(true);
-            }
-        }
-    }
-
-    public static class AutoJumpModule extends Module {
-        public AutoJumpModule() {
-            super("AUTO JUMP", "Jumps automatically on ground", Category.MISC, false);
-        }
-
-        @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player != null && mc.player.isOnGround() && (mc.player.input.movementForward != 0 || mc.player.input.movementSideways != 0)) {
-                mc.player.jump();
-            }
-        }
-    }
-
-    public static class SwimBoostModule extends Module {
-        public SwimBoostModule() {
-            super("SWIM BOOST", "Boosts movement in water", Category.MISC, false);
-        }
-
-        @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player != null && mc.player.isTouchingWater()) {
-                mc.player.setVelocity(mc.player.getVelocity().multiply(1.08, 1.0, 1.08));
-            }
-        }
-    }
-
-    public static class KeyPearlModule extends Module {
-        public KeyPearlModule() {
-            super("KEY PEARL", "Selects ender pearl and uses it", Category.MISC, false);
-        }
-
-        @Override
-        public void onEnable(MinecraftClient mc) {
-            if (mc.player == null) return;
-            for (int i = 0; i < 9; i++) {
-                if (mc.player.getInventory().getStack(i).getItem() == Items.ENDER_PEARL) {
-                    mc.player.getInventory().selectedSlot = i;
-                    mc.doItemUse();
+                if (player.getInventory().getStack(i).getItem() == Items.BOW) {
+                    player.getInventory().selectedSlot = i;
                     break;
                 }
             }
+        }
+    }
+
+    public static class AutoLog extends Module {
+        public final IntSetting minHealth = new IntSetting("أقل صحة", 6, 2, 14, 1);
+
+        public AutoLog() {
+            super("خروج تلقائي", "AutoLog", "يطلعك من السيرفر إذا نزلت صحتك عن الرقم اللي تحدده", Category.DONUT);
+            addSetting(minHealth);
+        }
+
+        @Override
+        public void onTick() {
+            ClientPlayerEntity player = mc.player;
+            if (player == null || mc.world == null || mc.getNetworkHandler() == null) return;
+            if (player.isAlive() && player.getHealth() <= minHealth.value) {
+                mc.getNetworkHandler().getConnection().disconnect(Text.literal("[DarkClient] AutoLog: Low Health!"));
+                this.enabled = false;
+            }
+        }
+    }
+
+    public static class AntiTrap extends Module {
+        public AntiTrap() { super("فك الحصار", "AntiTrap", "يساعدك تطلع وينقزك إذا انحشرت أو صدمت", Category.DONUT); }
+
+        @Override
+        public void onTick() {
+            ClientPlayerEntity player = mc.player;
+            if (player == null) return;
+            player.fallDistance = 0.0f;
+            if (player.horizontalCollision && player.isOnGround()) player.jump();
+        }
+    }
+
+    public static class NameProtect extends Module {
+        public NameProtect() { super("إخفاء الاسم", "NameProtect", "يخفي اسمك في الـ HUD", Category.CLIENT); }
+    }
+
+    public static class AntiAfk extends Module {
+        public AntiAfk() { super("منع الخمول", "AntiAfk", "يلف نظرك وينط خفيف عشان ما يطردك السيرفر", Category.DONUT); }
+
+        @Override
+        public void onTick() {
+            ClientPlayerEntity player = mc.player;
+            if (player != null && globalTick % 140 == 0) {
+                player.setYaw(player.getYaw() + 4.0f);
+                if (player.isOnGround()) player.jump();
+            }
+        }
+    }
+
+    public static class AutoRespawn extends Module {
+        public AutoRespawn() { super("رسوب تلقائي", "AutoRespawn", "يرسبنك لحالك أول ما تموت", Category.DONUT); }
+
+        @Override
+        public void onTick() {
+            ClientPlayerEntity player = mc.player;
+            if (player != null && player.isDead()) {
+                player.requestRespawn();
+            }
+        }
+    }
+
+    public static class PanicDisconnect extends Module {
+        public PanicDisconnect() { super("فصل فوري", "PanicDC", "يفصلك من السيرفر فوراً أول ما تشغله", Category.DONUT); }
+
+        @Override
+        public void onEnable() {
             this.enabled = false;
-        }
-    }
-
-    public static class KeyWindChargeModule extends Module {
-        public KeyWindChargeModule() {
-            super("KEY WIND CHARGE", "Selects wind charge and uses it", Category.MISC, false);
-        }
-
-        @Override
-        public void onEnable(MinecraftClient mc) {
-            if (mc.player == null) return;
-            for (int i = 0; i < 9; i++) {
-                if (mc.player.getInventory().getStack(i).getItem() == Items.WIND_CHARGE) {
-                    mc.player.getInventory().selectedSlot = i;
-                    mc.doItemUse();
-                    break;
-                }
+            if (mc.getNetworkHandler() != null && mc.getNetworkHandler().getConnection() != null) {
+                mc.getNetworkHandler().getConnection().disconnect(Text.literal("[DarkClient] Panic Disconnect"));
             }
-            this.enabled = false;
-        }
-    }
-
-    public static class AutoFireworkModule extends Module {
-        public AutoFireworkModule() {
-            super("AUTO FIREWORK", "Uses firework while gliding", Category.MISC, false);
-        }
-
-        @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player != null && mc.player.isGliding() && tickCounter % 25 == 0) {
-                for (int i = 0; i < 9; i++) {
-                    if (mc.player.getInventory().getStack(i).getItem() == Items.FIREWORK_ROCKET) {
-                        mc.player.getInventory().selectedSlot = i;
-                        mc.doItemUse();
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    public static class CoordsAnnounceModule extends Module {
-        public CoordsAnnounceModule() {
-            super("COORDS PING", "Shows current coords banner", Category.MISC, false);
-        }
-
-        @Override
-        public void onEnable(MinecraftClient mc) {
-            if (mc.player != null) {
-                setStatus(String.format("XYZ: %.0f, %.0f, %.0f", mc.player.getX(), mc.player.getY(), mc.player.getZ()));
-            }
-            this.enabled = false;
-        }
-    }
-
-    public static class StepAssistModule extends Module {
-        public StepAssistModule() {
-            super("STEP ASSIST", "Steps up single blocks smoothly", Category.MISC, false);
-        }
-
-        @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player != null && mc.player.horizontalCollision && mc.player.isOnGround() && mc.player.input.movementForward > 0) {
-                mc.player.jump();
-            }
-        }
-    }
-
-    public static class SafeWalkModule extends Module {
-        public SafeWalkModule() {
-            super("SAFE WALK", "Prevents walking off ledges", Category.MISC, false);
-        }
-
-        @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player == null || mc.world == null) return;
-            boolean nearEdge = mc.player.isOnGround() && mc.world.isAir(mc.player.getBlockPos().down());
-            mc.options.sneakKey.setPressed(nearEdge);
-        }
-
-        @Override
-        public void onDisable(MinecraftClient mc) {
-            mc.options.sneakKey.setPressed(false);
-        }
-    }
-
-    public static class NoFallModule extends Module {
-        public NoFallModule() {
-            super("NO FALL", "Reduces fall velocity near ground", Category.MISC, false);
-        }
-
-        @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player != null && mc.player.fallDistance > 2.5f && !mc.player.isGliding()) {
-                mc.player.setOnGround(true);
-            }
-        }
-    }
-
-    public static class AntiAfkModule extends Module {
-        public AntiAfkModule() {
-            super("ANTI AFK", "Prevents idle kick periodically", Category.MISC, false);
-        }
-
-        @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player != null && tickCounter % 120 == 0) {
-                mc.player.setYaw(mc.player.getYaw() + 4.0f);
-                if (mc.player.isOnGround()) {
-                    mc.player.jump();
-                }
-            }
-        }
-    }
-
-    public static class SprintModule extends Module {
-        public SprintModule() {
-            super("SPRINT", "Automatically sprints while moving", Category.MISC, false);
-        }
-
-        @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player != null && mc.player.input.movementForward > 0 && !mc.player.horizontalCollision) {
-                mc.player.setSprinting(true);
-            }
-        }
-    }
-
-    public static class AutoWalkModule extends Module {
-        public AutoWalkModule() {
-            super("AUTO WALK", "Walks forward automatically", Category.MISC, false);
-        }
-
-        @Override
-        public void onTick(MinecraftClient mc) {
-            mc.options.forwardKey.setPressed(true);
-        }
-
-        @Override
-        public void onDisable(MinecraftClient mc) {
-            mc.options.forwardKey.setPressed(false);
-        }
-    }
-
-    public static class AutoMineModule extends Module {
-        public AutoMineModule() {
-            super("AUTO MINE", "Holds attack on targeted blocks", Category.MISC, false);
-        }
-
-        @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.crosshairTarget != null && mc.crosshairTarget.getType() == HitResult.Type.BLOCK) {
-                mc.options.attackKey.setPressed(true);
-            } else {
-                mc.options.attackKey.setPressed(false);
-            }
-        }
-
-        @Override
-        public void onDisable(MinecraftClient mc) {
-            mc.options.attackKey.setPressed(false);
-        }
-    }
-
-    public static class AutoClickerModule extends Module {
-        public AutoClickerModule() {
-            super("AUTO CLICKER", "Periodic attack swings", Category.COMBAT, false);
-        }
-
-        @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player != null && tickCounter % 8 == 0 && mc.currentScreen == null) {
-                mc.player.swingHand(Hand.MAIN_HAND);
-            }
-        }
-    }
-
-    public static class FreecamModule extends Module {
-        public FreecamModule() {
-            super("FREECAM", "Detached camera mode", Category.MISC, false);
-        }
-
-        @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player != null) {
-                mc.player.noClip = true;
-                mc.player.getAbilities().flying = true;
-            }
-        }
-
-        @Override
-        public void onDisable(MinecraftClient mc) {
-            if (mc.player != null) {
-                mc.player.noClip = false;
-                if (!mc.player.isCreative() && !mc.player.isSpectator()) {
-                    mc.player.getAbilities().flying = false;
-                }
-            }
-        }
-    }
-
-    public static class BlockScanModule extends Module {
-        private final Item i1;
-        private final Item i2;
-
-        public BlockScanModule(String name, String desc, Item i1, Item i2) {
-            super(name, desc, Category.BASEFINDING, false);
-            this.i1 = i1;
-            this.i2 = i2;
-        }
-
-        @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player == null || mc.world == null || tickCounter % 60 != 0) return;
-            BlockPos origin = mc.player.getBlockPos();
-            int count = 0;
-            for (int dx = -8; dx <= 8; dx += 2) {
-                for (int dy = -6; dy <= 6; dy += 2) {
-                    for (int dz = -8; dz <= 8; dz += 2) {
-                        var st = mc.world.getBlockState(origin.add(dx, dy, dz));
-                        if (st.isOf(Blocks.DIAMOND_ORE) && (i1 == Items.DIAMOND_ORE || i2 == Items.DIAMOND_ORE)) count++;
-                        else if (st.isOf(Blocks.DEEPSLATE_DIAMOND_ORE) && (i1 == Items.DIAMOND_ORE || i2 == Items.DIAMOND_ORE)) count++;
-                        else if (st.isOf(Blocks.ANCIENT_DEBRIS) && i1 == Items.ANCIENT_DEBRIS) count++;
-                        else if ((st.isOf(Blocks.EMERALD_ORE) || st.isOf(Blocks.DEEPSLATE_EMERALD_ORE)) && i1 == Items.EMERALD_ORE) count++;
-                        else if ((st.isOf(Blocks.GOLD_ORE) || st.isOf(Blocks.DEEPSLATE_GOLD_ORE)) && i1 == Items.GOLD_ORE) count++;
-                        else if ((st.isOf(Blocks.IRON_ORE) || st.isOf(Blocks.DEEPSLATE_IRON_ORE)) && i1 == Items.IRON_ORE) count++;
-                        else if ((st.isOf(Blocks.END_PORTAL_FRAME) || st.isOf(Blocks.OBSIDIAN)) && i1 == Items.END_PORTAL_FRAME) count++;
-                    }
-                }
-            }
-            if (count > 0) {
-                setStatus(this.name + ": " + count + " matches");
-            }
-        }
-    }
-
-    public static class ChunkBorderModule extends ToggleModule {
-        public ChunkBorderModule() {
-            super("CHUNK BORDER", Category.BASEFINDING, "Draws current chunk box", false);
-        }
-    }
-
-    public static class ChunkCoordModule extends Module {
-        public ChunkCoordModule() {
-            super("CHUNK COORDS", "Shows current chunk coordinates", Category.BASEFINDING, false);
-        }
-
-        @Override
-        public void onEnable(MinecraftClient mc) {
-            if (mc.player != null) {
-                setStatus("Chunk: " + mc.player.getChunkPos().x + ", " + mc.player.getChunkPos().z);
-            }
-            this.enabled = false;
-        }
-    }
-
-    public static class LightLevelModule extends Module {
-        public LightLevelModule() {
-            super("LIGHT LEVEL", "Shows block light at position", Category.BASEFINDING, false);
-        }
-
-        @Override
-        public void onEnable(MinecraftClient mc) {
-            if (mc.player != null && mc.world != null) {
-                setStatus("Light: " + mc.world.getLightLevel(mc.player.getBlockPos()));
-            }
-            this.enabled = false;
-        }
-    }
-
-    public static class EntityChunkModule extends Module {
-        public EntityChunkModule() {
-            super("ENTITY SCAN", "Counts nearby entities", Category.BASEFINDING, false);
-        }
-
-        @Override
-        public void onEnable(MinecraftClient mc) {
-            if (mc.world != null) {
-                setStatus("Entities: " + mc.world.getEntities().size());
-            }
-            this.enabled = false;
-        }
-    }
-
-    public static class TileCounterModule extends Module {
-        public TileCounterModule() {
-            super("TILE SCAN", "Counts block entities in current chunk", Category.BASEFINDING, false);
-        }
-
-        @Override
-        public void onEnable(MinecraftClient mc) {
-            if (mc.player != null && mc.world != null) {
-                Chunk c = mc.world.getChunk(mc.player.getChunkPos().x, mc.player.getChunkPos().z, ChunkStatus.FULL, false);
-                int cnt = (c instanceof WorldChunk wc) ? wc.getBlockEntities().size() : 0;
-                setStatus("Tiles in chunk: " + cnt);
-            }
-            this.enabled = false;
-        }
-    }
-
-    public static class BaseRadarModule extends Module {
-        public BaseRadarModule() {
-            super("BASE RADAR", "Scans storage tiles in loaded chunks", Category.BASEFINDING, false);
-        }
-
-        @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player == null || mc.world == null || tickCounter % 80 != 0) return;
-            int tiles = 0;
-            int cx = mc.player.getChunkPos().x;
-            int cz = mc.player.getChunkPos().z;
-            for (int x = cx - 2; x <= cx + 2; x++) {
-                for (int z = cz - 2; z <= cz + 2; z++) {
-                    Chunk c = mc.world.getChunk(x, z, ChunkStatus.FULL, false);
-                    if (c instanceof WorldChunk wc) {
-                        tiles += wc.getBlockEntities().size();
-                    }
-                }
-            }
-            if (tiles > 0) {
-                setStatus("Base tiles nearby: " + tiles);
-            }
-        }
-    }
-
-    public static class FullbrightModule extends Module {
-        public FullbrightModule() {
-            super("FULLBRIGHT", "See clearly in the dark", Category.RENDER, false);
-        }
-
-        @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player != null) {
-                mc.player.addStatusEffect(new StatusEffectInstance(StatusEffects.NIGHT_VISION, 500, 0, false, false, false));
-            }
-        }
-
-        @Override
-        public void onDisable(MinecraftClient mc) {
-            if (mc.player != null) {
-                mc.player.removeStatusEffect(StatusEffects.NIGHT_VISION);
-            }
-        }
-    }
-
-    public static class EffectModule extends Module {
-        private final net.minecraft.registry.entry.RegistryEntry<net.minecraft.entity.effect.StatusEffect> effect;
-
-        public EffectModule(String name, String desc, net.minecraft.registry.entry.RegistryEntry<net.minecraft.entity.effect.StatusEffect> effect) {
-            super(name, desc, Category.RENDER, false);
-            this.effect = effect;
-        }
-
-        @Override
-        public void onTick(MinecraftClient mc) {
-            if (mc.player != null && mc.player.hasStatusEffect(effect)) {
-                mc.player.removeStatusEffect(effect);
-            }
-        }
-    }
-
-    public static class ThemeSwitchModule extends Module {
-        private final int idx;
-
-        public ThemeSwitchModule(String name, String desc, int idx) {
-            super(name, desc, Category.CLIENT, false);
-            this.idx = idx;
-        }
-
-        @Override
-        public void onEnable(MinecraftClient mc) {
-            themeIndex = idx;
-            setStatus("Theme: " + this.name);
-            this.enabled = false;
-        }
-    }
-
-    public static class CompactRowsModule extends Module {
-        public CompactRowsModule() {
-            super("COMPACT ROWS", "Compact row height in GUI", Category.CLIENT, false);
-        }
-
-        @Override
-        public void onEnable(MinecraftClient mc) {
-            compactRows = true;
-        }
-
-        @Override
-        public void onDisable(MinecraftClient mc) {
-            compactRows = false;
-        }
-    }
-
-    public static class DragSnapModule extends Module {
-        public DragSnapModule() {
-            super("DRAG SNAP", "Snaps columns while dragging", Category.CLIENT, false);
-        }
-
-        @Override
-        public void onEnable(MinecraftClient mc) {
-            snapDrag = true;
-        }
-
-        @Override
-        public void onDisable(MinecraftClient mc) {
-            snapDrag = false;
-        }
-    }
-
-    public static class ResetGuiModule extends Module {
-        public ResetGuiModule() {
-            super("RESET GUI", "Resets column positions", Category.CLIENT, false);
-        }
-
-        @Override
-        public void onEnable(MinecraftClient mc) {
-            if (mc.currentScreen instanceof ColumnGui cg) {
-                cg.resetPositions();
-            }
-            setStatus("GUI layout reset");
-            this.enabled = false;
-        }
-    }
-
-    public static class EnableAllCombatModule extends Module {
-        public EnableAllCombatModule() {
-            super("COMBAT ON", "Enables safe combat modules", Category.CLIENT, false);
-        }
-
-        @Override
-        public void onEnable(MinecraftClient mc) {
-            for (Module m : Modules.byCategory(Category.COMBAT)) {
-                if (!m.name.equals("AUTO WALK") && !m.name.equals("AUTO CLICKER")) {
-                    m.enabled = true;
-                }
-            }
-            setStatus("Combat enabled");
-            this.enabled = false;
-        }
-    }
-
-    public static class DisableAllCombatModule extends Module {
-        public DisableAllCombatModule() {
-            super("COMBAT OFF", "Disables combat modules", Category.CLIENT, false);
-        }
-
-        @Override
-        public void onEnable(MinecraftClient mc) {
-            for (Module m : Modules.byCategory(Category.COMBAT)) {
-                m.enabled = false;
-            }
-            setStatus("Combat disabled");
-            this.enabled = false;
-        }
-    }
-
-    public static class EnableAllRenderModule extends Module {
-        public EnableAllRenderModule() {
-            super("RENDER ON", "Enables HUD & ESP modules", Category.CLIENT, false);
-        }
-
-        @Override
-        public void onEnable(MinecraftClient mc) {
-            for (Module m : Modules.byCategory(Category.RENDER)) {
-                m.enabled = true;
-            }
-            setStatus("Render enabled");
-            this.enabled = false;
-        }
-    }
-
-    public static class DisableAllRenderModule extends Module {
-        public DisableAllRenderModule() {
-            super("RENDER OFF", "Disables extra ESP modules", Category.CLIENT, false);
-        }
-
-        @Override
-        public void onEnable(MinecraftClient mc) {
-            for (Module m : Modules.byCategory(Category.RENDER)) {
-                if (!m.name.equals("HUD")) m.enabled = false;
-            }
-            setStatus("Render cleared");
-            this.enabled = false;
-        }
-    }
-
-    public static class StatusPulseModule extends Module {
-        private final String bannerText;
-
-        public StatusPulseModule(String name, String desc, String bannerText) {
-            super(name, desc, Category.CLIENT, false);
-            this.bannerText = bannerText;
-        }
-
-        @Override
-        public void onEnable(MinecraftClient mc) {
-            setStatus(bannerText);
-            this.enabled = false;
-        }
-    }
-
-    public static class KeybindHintModule extends Module {
-        public KeybindHintModule() {
-            super("KEYBIND INFO", "Shows GUI open key", Category.CLIENT, false);
-        }
-
-        @Override
-        public void onEnable(MinecraftClient mc) {
-            setStatus("GUI Key: Right Shift or /dc");
-            this.enabled = false;
-        }
-    }
-
-    public static class CommandHintModule extends Module {
-        public CommandHintModule() {
-            super("CMD INFO", "Shows client command", Category.CLIENT, false);
-        }
-
-        @Override
-        public void onEnable(MinecraftClient mc) {
-            setStatus("Command: /dc");
-            this.enabled = false;
-        }
-    }
-
-    public static class ModVersionModule extends Module {
-        public ModVersionModule() {
-            super("VERSION INFO", "Shows client version", Category.CLIENT, false);
-        }
-
-        @Override
-        public void onEnable(MinecraftClient mc) {
-            setStatus(DarkClient.NAME + " " + DarkClient.SUBTITLE);
-            this.enabled = false;
-        }
-    }
-
-    public static class SessionTimerModule extends Module {
-        public SessionTimerModule() {
-            super("TICK COUNTER", "Shows client tick count", Category.CLIENT, false);
-        }
-
-        @Override
-        public void onEnable(MinecraftClient mc) {
-            setStatus("Ticks: " + tickCounter);
-            this.enabled = false;
-        }
-    }
-
-    public static class ToggleModule extends Module {
-        public ToggleModule(String name, Category category, String description, boolean defaultOn) {
-            super(name, description, category, defaultOn);
         }
     }
 
     public static abstract class Module {
+        protected static final MinecraftClient mc = MinecraftClient.getInstance();
         public final String name;
+        public final String codeName;
         public final String description;
         public final Category category;
+        public final List<Setting> settings = new ArrayList<>();
         public boolean enabled;
+        public int keybind = GLFW.GLFW_KEY_UNKNOWN;
 
-        protected Module(String name, String description, Category category, boolean enabled) {
+        protected Module(String name, String codeName, String description, Category category) {
             this.name = name;
+            this.codeName = codeName;
             this.description = description;
             this.category = category;
-            this.enabled = enabled;
         }
 
-        public void toggle(MinecraftClient mc) {
+        protected void addSetting(Setting s) {
+            this.settings.add(s);
+        }
+
+        public void toggle() {
             this.enabled = !this.enabled;
-            if (this.enabled) {
-                this.onEnable(mc);
-            } else {
-                this.onDisable(mc);
+            try {
+                if (this.enabled) {
+                    this.onEnable();
+                } else {
+                    this.onDisable();
+                }
+            } catch (Throwable ignored) {
             }
         }
 
-        public void onEnable(MinecraftClient mc) {
+        public void onEnable() {
         }
 
-        public void onDisable(MinecraftClient mc) {
+        public void onDisable() {
         }
 
-        public void onTick(MinecraftClient mc) {
+        public void onTick() {
         }
     }
 }
