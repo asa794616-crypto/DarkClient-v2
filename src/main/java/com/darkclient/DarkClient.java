@@ -51,6 +51,7 @@ import net.minecraft.client.render.VertexFormats;
 import net.minecraft.client.render.VertexRendering;
 import net.minecraft.client.util.InputUtil;
 import net.minecraft.client.util.math.MatrixStack;
+import net.minecraft.client.world.ClientWorld;
 import net.minecraft.component.DataComponentTypes;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.EquipmentSlot;
@@ -93,9 +94,9 @@ public class DarkClient implements ClientModInitializer {
     private static final boolean[] prevKeyDown = new boolean[GLFW.GLFW_KEY_LAST + 1];
 
     public static int countEntities(World world) {
-        if (world == null) return 0;
+        if (!(world instanceof ClientWorld cw)) return 0;
         int count = 0;
-        for (Entity ignored : world.getEntities()) {
+        for (Entity ignored : cw.getEntities()) {
             count++;
         }
         return count;
