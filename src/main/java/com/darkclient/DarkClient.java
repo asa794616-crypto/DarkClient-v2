@@ -1743,7 +1743,7 @@ public class DarkClient implements ClientModInitializer {
                 }
                 for (int i = 0; i < 9; i++) {
                     if (player.getInventory().getStack(i).getComponents().contains(DataComponentTypes.FOOD)) {
-                        player.getInventory().selectedSlot = i;
+                        player.getInventory().setSelectedSlot(i);
                         mc.options.useKey.setPressed(true);
                         eatingByAutoEat = true;
                         return;
@@ -1866,7 +1866,7 @@ public class DarkClient implements ClientModInitializer {
             if (player.getMainHandStack().getItem() == Items.BOW) return;
             for (int i = 0; i < 9; i++) {
                 if (player.getInventory().getStack(i).getItem() == Items.BOW) {
-                    player.getInventory().selectedSlot = i;
+                    player.getInventory().setSelectedSlot(i);
                     break;
                 }
             }
