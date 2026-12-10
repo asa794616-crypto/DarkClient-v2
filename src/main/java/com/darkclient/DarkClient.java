@@ -5,6 +5,8 @@ import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.blaze3d.platform.DepthTestFunction;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -190,7 +192,7 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static String keyName(int keyCode) {
-        if (keyCode <= GLFW.GLFW_KEY_UNKNOWN) return "بلا زر";
+        if (keyCode <= GLFW.GLFW_KEY_UNKNOWN) return "None";
         String name = GLFW.glfwGetKeyName(keyCode, 0);
         if (name != null && !name.isBlank()) {
             return name.toUpperCase();
@@ -237,7 +239,7 @@ public class DarkClient implements ClientModInitializer {
 
         @Override
         public String valueLabel() {
-            return value ? "شغال" : "طافي";
+            return value ? "ON" : "OFF";
         }
 
         @Override
@@ -459,6 +461,8 @@ public class DarkClient implements ClientModInitializer {
             list.add(new MobEsp());
             list.add(new Tracers());
             list.add(new Fullbright());
+            list.add(new FreeLook());
+            list.add(new FreeCam());
 
             // CLIENT
             list.add(new NameProtect());
@@ -511,29 +515,25 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class ClickGui extends Screen {
-        private static final int PANEL_W = 104;
+        private static final int PANEL_W = 116;
         private static final int HEADER_H = 14;
-        private static final int ROW_H = 13;
-        private static final int SETTING_H = 22;
+        private static final int ROW_H = 14;
+        private static final int SUB_H = 20;
+        private static final int BIND_H = 14;
         private static final int GAP = 6;
 
         private final Map<Category, int[]> panelPos = new LinkedHashMap<>();
         private Category draggingCat;
         private double dragOffsetX;
         private double dragOffsetY;
-        private Module selectedModule;
         private Module listeningBindModule;
         private IntSetting draggingSlider;
         private boolean searchFocused;
-        private boolean showAllMods;
         private String hoveredDesc;
-        private int configsBtnX;
-        private int configsBtnY;
-        private int configsBtnW = 68;
-        private int configsBtnH = 14;
-        private int gearX;
-        private int gearY;
-        private int gearSize = 12;
+        private int resetBtnX;
+        private int resetBtnY;
+        private int resetBtnW = 76;
+        private int resetBtnH = 14;
 
         public ClickGui() {
             super(Text.literal(DarkClient.NAME));
@@ -548,7 +548,7 @@ public class DarkClient implements ClientModInitializer {
             int count = Category.values().length;
             int totalW = count * PANEL_W + (count - 1) * GAP;
             int startX = Math.max(4, (this.width - totalW) / 2);
-            int startY = Math.max(14, (this.height / 2) - 96);
+            int startY = Math.max(18, (this.height / 2) - 96);
             int idx = 0;
             for (Category c : Category.values()) {
                 int[] p = panelPos.get(c);
@@ -559,14 +559,30 @@ public class DarkClient implements ClientModInitializer {
                 idx++;
             }
 
-            this.configsBtnW = 68;
-            this.configsBtnH = 14;
-            this.configsBtnX = Math.max(4, (this.width - this.configsBtnW) / 2);
-            this.configsBtnY = Math.min(this.height - 26, startY + 188);
+            this.resetBtnW = 76;
+            this.resetBtnH = 14;
+            this.resetBtnX = Math.max(4, (this.width - this.resetBtnW) / 2);
+            this.resetBtnY = this.height - 20;
+        }
 
-            this.gearSize = 12;
-            this.gearX = this.width - 22;
-            this.gearY = startY - 14;
+        private int computePanelBodyHeight(List<Module> mods) {
+            if (mods.isEmpty()) return ROW_H + 2;
+            int h = 2;
+            for (Module m : mods) {
+                h += ROW_H;
+                if (m.expanded && !m.settings.isEmpty()) {
+                    h += m.settings.size() * SUB_H + BIND_H;
+                }
+            }
+            return h;
+        }
+
+        private int[] inlineSliderBounds(int px, int ry) {
+            int tx = px + 6;
+            int ty = ry + 13;
+            int tw = PANEL_W - 12;
+            int th = 4;
+            return new int[]{tx, ty, tw, th};
         }
 
         @Override
@@ -576,9 +592,9 @@ public class DarkClient implements ClientModInitializer {
                 g.fill(0, 0, this.width, this.height, 0x66000000);
                 this.hoveredDesc = null;
 
-                g.fill(4, 3, 212, 15, Theme.PANEL_BG);
-                g.drawBorder(4, 3, 208, 12, Theme.BORDER);
-                g.drawText(this.textRenderer, DarkClient.NAME + " | يسار: تشغيل | يمين: إعدادات", 8, 6, Theme.TEXT_BRIGHT, false);
+                g.fill(4, 3, 218, 15, Theme.PANEL_BG);
+                g.drawBorder(4, 3, 214, 12, Theme.BORDER);
+                g.drawText(this.textRenderer, DarkClient.NAME + " | LMB: Toggle | Arrow: Settings", 8, 6, Theme.TEXT_BRIGHT, false);
 
                 int sbW = 136;
                 int sbH = 13;
@@ -586,7 +602,9 @@ public class DarkClient implements ClientModInitializer {
                 int sbY = 3;
                 g.fill(sbX, sbY, sbX + sbW, sbY + sbH, Theme.PANEL_BG);
                 g.drawBorder(sbX, sbY, sbW, sbH, searchFocused ? Theme.ACCENT_WHITE : Theme.BORDER);
-                String sbText = searchFilter.isEmpty() ? (searchFocused ? "_" : "بحث عربي / انجليزي...") : searchFilter + (searchFocused ? "_" : "");
+                String sbText = searchFilter.isEmpty()
+                        ? (searchFocused ? "_" : "Search...")
+                        : searchFilter + (searchFocused ? "_" : "");
                 g.drawText(this.textRenderer, sbText, sbX + 5, sbY + 3, searchFilter.isEmpty() ? Theme.TEXT_DIM : Theme.TEXT_BRIGHT, false);
 
                 for (Category c : Category.values()) {
@@ -594,7 +612,7 @@ public class DarkClient implements ClientModInitializer {
                     int px = pos[0];
                     int py = pos[1];
                     List<Module> mods = Modules.byCategory(c);
-                    int bodyH = Math.max(1, mods.size()) * ROW_H + 2;
+                    int bodyH = computePanelBodyHeight(mods);
                     int totalH = HEADER_H + bodyH;
 
                     g.fill(px, py, px + PANEL_W, py + totalH, Theme.PANEL_BG);
@@ -602,67 +620,101 @@ public class DarkClient implements ClientModInitializer {
                     g.fill(px, py, px + PANEL_W, py + HEADER_H, Theme.HEADER_BG);
                     g.fill(px, py + HEADER_H - 1, px + PANEL_W, py + HEADER_H, Theme.BORDER);
 
-                    g.drawText(this.textRenderer, c.title, px + 14, py + 3, Theme.TEXT_BRIGHT, false);
-                    g.fill(px + PANEL_W - 10, py + 4, px + PANEL_W - 4, py + 10, Theme.ROW_ACTIVE);
-                    g.drawBorder(px + PANEL_W - 10, py + 4, 6, 6, Theme.TEXT_DIM);
+                    g.drawText(this.textRenderer, c.title, px + 8, py + 3, Theme.TEXT_BRIGHT, false);
 
                     if (mods.isEmpty()) {
-                        g.drawText(this.textRenderer, "ما فيه نتائج", px + 6, py + HEADER_H + 4, Theme.TEXT_MUTED, false);
+                        g.drawText(this.textRenderer, "No matches", px + 6, py + HEADER_H + 4, Theme.TEXT_MUTED, false);
                         continue;
                     }
 
                     int ry = py + HEADER_H + 1;
                     for (Module m : mods) {
-                        boolean hovered = mx >= px && mx <= px + PANEL_W && my >= ry && my < ry + ROW_H;
-                        boolean isSelected = selectedModule == m;
-                        int rowColor = hovered ? Theme.ROW_HOVER : (m.enabled ? Theme.ROW_ACTIVE : Theme.ROW_IDLE);
-                        g.fill(px + 1, ry, px + PANEL_W - 1, ry + ROW_H - 1, rowColor);
-                        if (isSelected) {
-                            g.drawBorder(px + 1, ry, PANEL_W - 2, ROW_H - 1, Theme.ACCENT_WHITE);
-                        }
+                        boolean hasSettings = !m.settings.isEmpty();
+                        int arrowX = px + PANEL_W - 18;
+                        int arrowW = 10;
 
-                        String label = m.name + ((m.keybind > 0) ? " [" + keyName(m.keybind) + "]" : "");
+                        boolean rowHovered = mx >= px + 1 && mx <= px + PANEL_W - 1 && my >= ry && my < ry + ROW_H;
+                        boolean arrowHovered = hasSettings && mx >= arrowX && mx <= arrowX + arrowW && my >= ry && my < ry + ROW_H;
+
+                        int rowColor = rowHovered ? Theme.ROW_HOVER : (m.enabled ? Theme.ROW_ACTIVE : Theme.ROW_IDLE);
+                        g.fill(px + 1, ry, px + PANEL_W - 1, ry + ROW_H - 1, rowColor);
+
                         g.drawText(
                                 this.textRenderer,
-                                label,
+                                m.name,
                                 px + 5,
                                 ry + 3,
                                 m.enabled ? Theme.TEXT_BRIGHT : Theme.TEXT_DIM,
                                 false
                         );
 
-                        int dotX = px + PANEL_W - 10;
-                        int dotY = ry + 3;
+                        if (hasSettings) {
+                            String arrow = m.expanded ? "v" : ">";
+                            g.drawText(
+                                    this.textRenderer,
+                                    arrow,
+                                    arrowX + 2,
+                                    ry + 3,
+                                    arrowHovered || m.expanded ? Theme.ACCENT_WHITE : Theme.TEXT_DIM,
+                                    false
+                            );
+                        }
+
+                        int dotX = px + PANEL_W - 7;
+                        int dotY = ry + 4;
                         g.fill(dotX, dotY, dotX + 5, dotY + 5, m.enabled ? Theme.ACCENT_WHITE : Theme.ROW_IDLE);
                         g.drawBorder(dotX, dotY, 5, 5, m.enabled ? Theme.TEXT_BRIGHT : Theme.TEXT_MUTED);
 
-                        if (hovered) {
+                        if (arrowHovered) {
+                            this.hoveredDesc = m.expanded ? "Hide settings" : "Show settings";
+                        } else if (rowHovered) {
                             this.hoveredDesc = m.name + ": " + m.description;
                         }
+
                         ry += ROW_H;
+
+                        if (m.expanded && hasSettings) {
+                            for (Setting s : m.settings) {
+                                boolean sHovered = mx >= px + 3 && mx <= px + PANEL_W - 3 && my >= ry && my < ry + SUB_H;
+                                g.fill(px + 3, ry, px + PANEL_W - 3, ry + SUB_H - 1, sHovered ? Theme.ROW_HOVER : 0x8814141A);
+                                g.drawText(this.textRenderer, s.name, px + 6, ry + 3, Theme.TEXT_DIM, false);
+
+                                String val = s.valueLabel();
+                                int vw = this.textRenderer.getWidth(val);
+                                g.drawText(this.textRenderer, val, px + PANEL_W - vw - 6, ry + 3, Theme.ACCENT_WHITE, false);
+
+                                if (s instanceof IntSetting is) {
+                                    int[] tr = inlineSliderBounds(px, ry);
+                                    g.fill(tr[0], tr[1], tr[0] + tr[2], tr[1] + tr[3], Theme.ROW_IDLE);
+                                    g.drawBorder(tr[0], tr[1], tr[2], tr[3], Theme.BORDER);
+                                    int fillW = (int) Math.round(tr[2] * is.ratio());
+                                    g.fill(tr[0], tr[1], tr[0] + fillW, tr[1] + tr[3], Theme.ACCENT_WHITE);
+                                }
+
+                                if (sHovered) {
+                                    this.hoveredDesc = (s instanceof IntSetting) ? "Drag slider or click to cycle" : "Click to toggle";
+                                }
+                                ry += SUB_H;
+                            }
+
+                            boolean bHovered = mx >= px + 3 && mx <= px + PANEL_W - 3 && my >= ry && my < ry + BIND_H;
+                            g.fill(px + 3, ry, px + PANEL_W - 3, ry + BIND_H - 1, bHovered ? Theme.ROW_HOVER : 0x8814141A);
+                            g.drawText(this.textRenderer, "Bind", px + 6, ry + 3, Theme.TEXT_DIM, false);
+                            String bLabel = (listeningBindModule == m) ? "Press key..." : keyName(m.keybind);
+                            g.drawText(this.textRenderer, bLabel, px + PANEL_W - this.textRenderer.getWidth(bLabel) - 6, ry + 3, Theme.ACCENT_WHITE, false);
+                            if (bHovered) {
+                                this.hoveredDesc = "Click to bind key (RMB to clear)";
+                            }
+                            ry += BIND_H;
+                        }
                     }
                 }
 
-                boolean cfgHovered = mx >= configsBtnX && mx <= configsBtnX + configsBtnW && my >= configsBtnY && my <= configsBtnY + configsBtnH;
-                g.fill(configsBtnX, configsBtnY, configsBtnX + configsBtnW, configsBtnY + configsBtnH, cfgHovered ? Theme.ROW_HOVER : Theme.PANEL_BG);
-                g.drawBorder(configsBtnX, configsBtnY, configsBtnW, configsBtnH, Theme.BORDER);
-                String cfgText = "CONFIGS";
-                g.drawText(this.textRenderer, cfgText, configsBtnX + (configsBtnW - this.textRenderer.getWidth(cfgText)) / 2, configsBtnY + 3, Theme.TEXT_BRIGHT, false);
-                if (cfgHovered) {
-                    this.hoveredDesc = "حفظ الإعدادات الآن أو تبديل العرض";
-                }
-
-                boolean gearHovered = mx >= gearX && mx <= gearX + gearSize && my >= gearY && my <= gearY + gearSize;
-                g.fill(gearX, gearY, gearX + gearSize, gearY + gearSize, gearHovered ? Theme.ROW_HOVER : Theme.PANEL_BG);
-                g.drawBorder(gearX, gearY, gearSize, gearSize, Theme.BORDER);
-                g.drawText(this.textRenderer, "*", gearX + 4, gearY + 2, Theme.TEXT_BRIGHT, false);
-                if (gearHovered) {
-                    this.hoveredDesc = "إعادة ترتيب القوائم وحفظ الكونفيج";
-                }
-
-                if (selectedModule != null) {
-                    renderSettingsPanel(g, mx, my);
-                }
+                boolean rstHovered = mx >= resetBtnX && mx <= resetBtnX + resetBtnW && my >= resetBtnY && my <= resetBtnY + resetBtnH;
+                g.fill(resetBtnX, resetBtnY, resetBtnX + resetBtnW, resetBtnY + resetBtnH, rstHovered ? Theme.ROW_HOVER : Theme.PANEL_BG);
+                g.drawBorder(resetBtnX, resetBtnY, resetBtnW, resetBtnH, Theme.BORDER);
+                String rstText = "RESET LAYOUT";
+                g.drawText(this.textRenderer, rstText, resetBtnX + (resetBtnW - this.textRenderer.getWidth(rstText)) / 2, resetBtnY + 3, Theme.TEXT_BRIGHT, false);
 
                 if (this.hoveredDesc != null) {
                     int tw = this.textRenderer.getWidth(this.hoveredDesc);
@@ -673,81 +725,6 @@ public class DarkClient implements ClientModInitializer {
                     g.drawText(this.textRenderer, this.hoveredDesc, tx + 4, ty + 3, Theme.TEXT_BRIGHT, false);
                 }
             } catch (Throwable ignored) {
-            }
-        }
-
-        private int rowsCountForSelected() {
-            if (selectedModule == null) return 0;
-            return selectedModule.settings.size() + 2;
-        }
-
-        private int[] settingsBoxBounds() {
-            int w = 212;
-            int h = HEADER_H + rowsCountForSelected() * SETTING_H + 6;
-            int x = Math.max(16, this.width - w - 16);
-            int y = 44;
-            return new int[]{x, y, w, h};
-        }
-
-        private int[] sliderTrackBounds(int sx, int sw, int ry) {
-            int tx = sx + 8;
-            int ty = ry + 13;
-            int tw = sw - 16;
-            int th = 5;
-            return new int[]{tx, ty, tw, th};
-        }
-
-        private void renderSettingsPanel(DrawContext g, int mx, int my) {
-            int[] b = settingsBoxBounds();
-            int sx = b[0];
-            int sy = b[1];
-            int sw = b[2];
-            int sh = b[3];
-
-            g.fill(sx, sy, sx + sw, sy + sh, Theme.PANEL_BG);
-            g.drawBorder(sx, sy, sw, sh, Theme.BORDER);
-            g.fill(sx, sy, sx + sw, sy + HEADER_H, Theme.HEADER_BG);
-            g.drawText(this.textRenderer, "إعدادات " + selectedModule.name, sx + 6, sy + 3, Theme.TEXT_BRIGHT, false);
-            g.drawText(this.textRenderer, "X", sx + sw - 12, sy + 3, Theme.TEXT_DIM, false);
-
-            int ry = sy + HEADER_H + 3;
-
-            for (Setting s : selectedModule.settings) {
-                boolean hovered = mx >= sx + 2 && mx <= sx + sw - 2 && my >= ry && my < ry + SETTING_H;
-                g.fill(sx + 2, ry, sx + sw - 2, ry + SETTING_H - 1, hovered ? Theme.ROW_HOVER : Theme.ROW_IDLE);
-                g.drawText(this.textRenderer, s.name, sx + 8, ry + 3, Theme.TEXT_DIM, false);
-                String val = s.valueLabel();
-                g.drawText(this.textRenderer, val, sx + sw - this.textRenderer.getWidth(val) - 8, ry + 3, Theme.ACCENT_WHITE, false);
-
-                if (s instanceof IntSetting is) {
-                    int[] tr = sliderTrackBounds(sx, sw, ry);
-                    g.fill(tr[0], tr[1], tr[0] + tr[2], tr[1] + tr[3], Theme.ROW_IDLE);
-                    g.drawBorder(tr[0], tr[1], tr[2], tr[3], Theme.BORDER);
-                    int fillW = (int) Math.round(tr[2] * is.ratio());
-                    g.fill(tr[0], tr[1], tr[0] + fillW, tr[1] + tr[3], Theme.ACCENT_WHITE);
-                }
-
-                if (hovered) {
-                    this.hoveredDesc = (s instanceof IntSetting) ? "اسحب الشريط أو اضغط يمين/يسار" : "اضغط للتبديل بين شغال وطافي";
-                }
-                ry += SETTING_H;
-            }
-
-            boolean bindHovered = mx >= sx + 2 && mx <= sx + sw - 2 && my >= ry && my < ry + SETTING_H;
-            g.fill(sx + 2, ry, sx + sw - 2, ry + SETTING_H - 1, bindHovered ? Theme.ROW_HOVER : Theme.ROW_IDLE);
-            g.drawText(this.textRenderer, "زر الاختصار", sx + 8, ry + 5, Theme.TEXT_DIM, false);
-            String bindLabel = (listeningBindModule == selectedModule) ? "اضغط زر..." : keyName(selectedModule.keybind);
-            g.drawText(this.textRenderer, bindLabel, sx + sw - this.textRenderer.getWidth(bindLabel) - 8, ry + 5, Theme.ACCENT_WHITE, false);
-            if (bindHovered) {
-                this.hoveredDesc = "اضغط لتحديد زر (يمين لمسح الزر)";
-            }
-            ry += SETTING_H;
-
-            boolean resetHovered = mx >= sx + 2 && mx <= sx + sw - 2 && my >= ry && my < ry + SETTING_H;
-            g.fill(sx + 2, ry, sx + sw - 2, ry + SETTING_H - 1, resetHovered ? Theme.ROW_HOVER : Theme.ROW_IDLE);
-            g.drawText(this.textRenderer, "استعادة الافتراضي", sx + 8, ry + 5, Theme.TEXT_BRIGHT, false);
-            if (resetHovered) {
-                this.hoveredDesc = "يرجع إعدادات الميزة للقيم الأصلية";
             }
         }
 
@@ -804,75 +781,21 @@ public class DarkClient implements ClientModInitializer {
             }
             searchFocused = false;
 
-            if (mx >= configsBtnX && mx <= configsBtnX + configsBtnW && my >= configsBtnY && my <= configsBtnY + configsBtnH) {
-                ConfigManager.save();
-                showAllMods = !showAllMods;
-                return true;
-            }
-
-            if (mx >= gearX && mx <= gearX + gearSize && my >= gearY && my <= gearY + gearSize) {
+            if (mx >= resetBtnX && mx <= resetBtnX + resetBtnW && my >= resetBtnY && my <= resetBtnY + resetBtnH) {
                 int count = Category.values().length;
                 int totalW = count * PANEL_W + (count - 1) * GAP;
                 int startX = Math.max(4, (this.width - totalW) / 2);
-                int startY = Math.max(14, (this.height / 2) - 96);
+                int startY = Math.max(18, (this.height / 2) - 96);
                 int idx = 0;
                 for (Category c : Category.values()) {
                     panelPos.put(c, new int[]{startX + idx * (PANEL_W + GAP), startY});
                     idx++;
                 }
+                for (Module m : Modules.list) {
+                    m.expanded = false;
+                }
                 ConfigManager.save();
                 return true;
-            }
-
-            if (selectedModule != null) {
-                int[] b = settingsBoxBounds();
-                int sx = b[0];
-                int sy = b[1];
-                int sw = b[2];
-
-                if (mx >= sx + sw - 16 && mx <= sx + sw && my >= sy && my <= sy + HEADER_H) {
-                    selectedModule = null;
-                    listeningBindModule = null;
-                    return true;
-                }
-
-                int ry = sy + HEADER_H + 3;
-                for (Setting s : selectedModule.settings) {
-                    if (mx >= sx + 2 && mx <= sx + sw - 2 && my >= ry && my < ry + SETTING_H) {
-                        if (button == 0 && s instanceof IntSetting is) {
-                            int[] tr = sliderTrackBounds(sx, sw, ry);
-                            is.setFromRatio((mx - tr[0]) / (double) Math.max(1, tr[2]));
-                            draggingSlider = is;
-                        } else {
-                            s.cycle(button == 0);
-                        }
-                        ConfigManager.save();
-                        return true;
-                    }
-                    ry += SETTING_H;
-                }
-
-                if (mx >= sx + 2 && mx <= sx + sw - 2 && my >= ry && my < ry + SETTING_H) {
-                    if (button == 1) {
-                        selectedModule.keybind = GLFW.GLFW_KEY_UNKNOWN;
-                        listeningBindModule = null;
-                        ConfigManager.save();
-                    } else {
-                        listeningBindModule = selectedModule;
-                    }
-                    return true;
-                }
-                ry += SETTING_H;
-
-                if (mx >= sx + 2 && mx <= sx + sw - 2 && my >= ry && my < ry + SETTING_H) {
-                    for (Setting s : selectedModule.settings) {
-                        s.resetDefault();
-                    }
-                    selectedModule.keybind = GLFW.GLFW_KEY_UNKNOWN;
-                    listeningBindModule = null;
-                    ConfigManager.save();
-                    return true;
-                }
             }
 
             for (Category c : Category.values()) {
@@ -880,7 +803,7 @@ public class DarkClient implements ClientModInitializer {
                 int px = pos[0];
                 int py = pos[1];
                 List<Module> mods = Modules.byCategory(c);
-                int totalH = HEADER_H + Math.max(1, mods.size()) * ROW_H + 2;
+                int totalH = HEADER_H + computePanelBodyHeight(mods);
 
                 if (button == 0 && mx >= px && mx <= px + PANEL_W && my >= py && my <= py + HEADER_H) {
                     this.draggingCat = c;
@@ -889,24 +812,61 @@ public class DarkClient implements ClientModInitializer {
                     return true;
                 }
 
+                if (mods.isEmpty() || mx < px || mx > px + PANEL_W || my < py + HEADER_H || my > py + totalH) {
+                    continue;
+                }
+
                 int ry = py + HEADER_H + 1;
                 for (Module m : mods) {
-                    if (mx >= px && mx <= px + PANEL_W && my >= ry && my < ry + ROW_H && my <= py + totalH) {
+                    boolean hasSettings = !m.settings.isEmpty();
+                    int arrowX = px + PANEL_W - 18;
+                    int arrowW = 10;
+
+                    if (my >= ry && my < ry + ROW_H) {
+                        if (hasSettings && mx >= arrowX && mx <= arrowX + arrowW) {
+                            m.expanded = !m.expanded;
+                            return true;
+                        }
                         if (button == 0) {
                             m.toggle();
                             ConfigManager.save();
                             return true;
-                        } else if (button == 1) {
-                            this.selectedModule = (this.selectedModule == m) ? null : m;
-                            this.listeningBindModule = null;
-                            return true;
-                        } else if (button == 2) {
-                            this.selectedModule = m;
-                            this.listeningBindModule = m;
+                        } else if (button == 1 && hasSettings) {
+                            m.expanded = !m.expanded;
                             return true;
                         }
                     }
+
                     ry += ROW_H;
+
+                    if (m.expanded && hasSettings) {
+                        for (Setting s : m.settings) {
+                            if (my >= ry && my < ry + SUB_H && mx >= px + 3 && mx <= px + PANEL_W - 3) {
+                                if (button == 0 && s instanceof IntSetting is) {
+                                    int[] tr = inlineSliderBounds(px, ry);
+                                    is.setFromRatio((mx - tr[0]) / (double) Math.max(1, tr[2]));
+                                    draggingSlider = is;
+                                } else {
+                                    s.cycle(button == 0);
+                                }
+                                ConfigManager.save();
+                                return true;
+                            }
+                            ry += SUB_H;
+                        }
+
+                        if (my >= ry && my < ry + BIND_H && mx >= px + 3 && mx <= px + PANEL_W - 3) {
+                            if (button == 1) {
+                                m.keybind = GLFW.GLFW_KEY_UNKNOWN;
+                                listeningBindModule = null;
+                                ConfigManager.save();
+                            } else {
+                                listeningBindModule = m;
+                            }
+                            return true;
+                        }
+                        ry += BIND_H;
+                    }
                 }
             }
             return super.mouseClicked(mx, my, button);
@@ -914,18 +874,27 @@ public class DarkClient implements ClientModInitializer {
 
         @Override
         public boolean mouseDragged(double mx, double my, int b, double ddx, double ddy) {
-            if (this.draggingSlider != null && selectedModule != null) {
-                int[] bounds = settingsBoxBounds();
-                int sx = bounds[0];
-                int sy = bounds[1];
-                int sw = bounds[2];
-                int idx = selectedModule.settings.indexOf(this.draggingSlider);
-                if (idx >= 0) {
-                    int ry = sy + HEADER_H + 3 + idx * SETTING_H;
-                    int[] tr = sliderTrackBounds(sx, sw, ry);
-                    this.draggingSlider.setFromRatio((mx - tr[0]) / (double) Math.max(1, tr[2]));
-                    ConfigManager.save();
-                    return true;
+            if (this.draggingSlider != null) {
+                for (Category c : Category.values()) {
+                    int[] pos = panelPos.get(c);
+                    int px = pos[0];
+                    int py = pos[1];
+                    int ry = py + HEADER_H + 1;
+                    for (Module m : Modules.byCategory(c)) {
+                        ry += ROW_H;
+                        if (m.expanded && !m.settings.isEmpty()) {
+                            for (Setting s : m.settings) {
+                                if (s == this.draggingSlider) {
+                                    int[] tr = inlineSliderBounds(px, ry);
+                                    this.draggingSlider.setFromRatio((mx - tr[0]) / (double) Math.max(1, tr[2]));
+                                    ConfigManager.save();
+                                    return true;
+                                }
+                                ry += SUB_H;
+                            }
+                            ry += BIND_H;
+                        }
+                    }
                 }
             }
             if (this.draggingCat != null) {
@@ -959,7 +928,7 @@ public class DarkClient implements ClientModInitializer {
                 }
                 TextRenderer tr = mc.textRenderer;
                 NameProtect np = Modules.get(NameProtect.class);
-                String playerTag = (np != null && np.enabled) ? "مخفي" : mc.player.getName().getString();
+                String playerTag = (np != null && np.enabled) ? "Hidden" : mc.player.getName().getString();
                 String title = DarkClient.NAME + " [" + playerTag + "]  " + mc.getCurrentFps() + " fps";
                 int tw = tr.getWidth(title);
 
@@ -969,7 +938,7 @@ public class DarkClient implements ClientModInitializer {
 
                 BlockPos bp = mc.player.getBlockPos();
                 String dir = cardinalDirection(mc.player.getYaw());
-                String coordLine = String.format("المكان: %d, %d, %d [%s]", bp.getX(), bp.getY(), bp.getZ(), dir);
+                String coordLine = String.format("Pos: %d, %d, %d [%s]", bp.getX(), bp.getY(), bp.getZ(), dir);
                 int cw = tr.getWidth(coordLine);
                 g.fill(4, 20, 14 + cw, 32, Theme.PANEL_BG);
                 g.drawBorder(4, 20, 10 + cw, 12, Theme.BORDER);
@@ -991,10 +960,10 @@ public class DarkClient implements ClientModInitializer {
 
         private static String cardinalDirection(float yaw) {
             float norm = ((yaw % 360.0f) + 360.0f) % 360.0f;
-            if (norm >= 315.0f || norm < 45.0f) return "جنوب";
-            if (norm >= 45.0f && norm < 135.0f) return "غرب";
-            if (norm >= 135.0f && norm < 225.0f) return "شمال";
-            return "شرق";
+            if (norm >= 315.0f || norm < 45.0f) return "South";
+            if (norm >= 45.0f && norm < 135.0f) return "West";
+            if (norm >= 135.0f && norm < 225.0f) return "North";
+            return "East";
         }
     }
 
@@ -1171,12 +1140,12 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class OreEsp extends Module {
-        public final IntSetting radius = new IntSetting("المدى", 16, 8, 28, 4);
-        public final IntSetting maxBoxes = new IntSetting("أقصى عدد", 140, 40, 260, 20);
+        public final IntSetting radius = new IntSetting("Radius", 16, 8, 28, 4);
+        public final IntSetting maxBoxes = new IntSetting("Max Boxes", 140, 40, 260, 20);
         public final List<OreEntry> foundOres = new ArrayList<>();
 
         public OreEsp() {
-            super("كشف المعادن", "OreEsp", "يطلع لك الألماس والذهب والحديد والديبري حولك", Category.BASEFINDING);
+            super("Ore ESP", "OreEsp", "Highlights ores around you", Category.BASEFINDING);
             addSetting(radius);
             addSetting(maxBoxes);
         }
@@ -1228,12 +1197,12 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class StorageEsp extends Module {
-        public final BoolSetting boxes = new BoolSetting("مربعات", true);
-        public final BoolSetting tracers = new BoolSetting("خطوط", true);
-        public final IntSetting chunkRadius = new IntSetting("مدى الشنكات", 4, 1, 6, 1);
+        public final BoolSetting boxes = new BoolSetting("Boxes", true);
+        public final BoolSetting tracers = new BoolSetting("Tracers", true);
+        public final IntSetting chunkRadius = new IntSetting("Chunks", 4, 1, 6, 1);
 
         public StorageEsp() {
-            super("كشف الصناديق", "StorageEsp", "مربعات وخطوط على الصناديق والشلكرات والبيكون", Category.BASEFINDING);
+            super("Storage ESP", "StorageEsp", "Boxes and tracers on storage blocks", Category.BASEFINDING);
             addSetting(boxes);
             addSetting(tracers);
             addSetting(chunkRadius);
@@ -1241,15 +1210,15 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class BrokenEsp extends Module {
-        public final IntSetting radius = new IntSetting("المدى", 16, 8, 28, 4);
-        public final IntSetting depthBelow = new IntSetting("العمق تحتك", 28, 12, 48, 4);
-        public final IntSetting minSolidWalls = new IntSetting("جدران صلبة", 4, 3, 5, 1);
+        public final IntSetting radius = new IntSetting("Radius", 16, 8, 28, 4);
+        public final IntSetting depthBelow = new IntSetting("Depth", 28, 12, 48, 4);
+        public final IntSetting minSolidWalls = new IntSetting("Walls", 4, 3, 5, 1);
 
         public final List<Box> detectedBoxes = new ArrayList<>();
         private int tickCounter;
 
         public BrokenEsp() {
-            super("كشف المكسور", "BrokenEsp", "يحدد الأماكن المحفورة والمكسرة تحتك وحولك", Category.BASEFINDING);
+            super("Broken ESP", "BrokenEsp", "Detects excavated or mined cavities nearby", Category.BASEFINDING);
             addSetting(radius);
             addSetting(depthBelow);
             addSetting(minSolidWalls);
@@ -1308,26 +1277,26 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class PlayerEsp extends Module {
-        public PlayerEsp() { super("كشف اللاعبين", "PlayerEsp", "يطلع مربعات على اللاعبين ورا الجدران", Category.RENDER); }
+        public PlayerEsp() { super("Player ESP", "PlayerEsp", "Draws boxes around players", Category.RENDER); }
     }
 
     public static class MobEsp extends Module {
-        public MobEsp() { super("كشف الوحوش", "MobEsp", "يطلع مربعات على الوحوش ورا الجدران", Category.RENDER); }
+        public MobEsp() { super("Mob ESP", "MobEsp", "Draws boxes around hostile mobs", Category.RENDER); }
     }
 
     public static class Tracers extends Module {
-        public final BoolSetting players = new BoolSetting("اللاعبين", true);
-        public final BoolSetting hostiles = new BoolSetting("الوحوش", false);
+        public final BoolSetting players = new BoolSetting("Players", true);
+        public final BoolSetting hostiles = new BoolSetting("Hostiles", false);
 
         public Tracers() {
-            super("خطوط التتبع", "Tracers", "خطوط منك إلى اللاعبين أو الوحوش", Category.RENDER);
+            super("Tracers", "Tracers", "Draws lines to players or mobs", Category.RENDER);
             addSetting(players);
             addSetting(hostiles);
         }
     }
 
     public static class Fullbright extends Module {
-        public Fullbright() { super("إضاءة كاملة", "Fullbright", "تشوف واضح في الظلام", Category.RENDER); }
+        public Fullbright() { super("Fullbright", "Fullbright", "Night vision in dark areas", Category.RENDER); }
 
         @Override
         public void onTick() {
@@ -1341,12 +1310,121 @@ public class DarkClient implements ClientModInitializer {
         }
     }
 
+    public static class FreeLook extends Module {
+        private float lockedYaw;
+        private float lockedPitch;
+        private float lookYawDelta;
+        private float lookPitchDelta;
+        private boolean initialized;
+
+        public FreeLook() {
+            super("FreeLook", "FreeLook", "Look around freely while keeping direction", Category.RENDER);
+        }
+
+        @Override
+        public void onEnable() {
+            initialized = false;
+            lookYawDelta = 0.0f;
+            lookPitchDelta = 0.0f;
+        }
+
+        @Override
+        public void onDisable() {
+            if (mc.player != null && initialized) {
+                mc.player.setYaw(lockedYaw);
+                mc.player.setPitch(lockedPitch);
+            }
+            initialized = false;
+        }
+
+        @Override
+        public void onTick() {
+            ClientPlayerEntity player = mc.player;
+            if (player == null) return;
+            if (!initialized) {
+                lockedYaw = player.getYaw();
+                lockedPitch = player.getPitch();
+                initialized = true;
+            }
+            float turnStep = 4.5f;
+            if (mc.getWindow() != null && mc.currentScreen == null) {
+                long h = mc.getWindow().getHandle();
+                if (GLFW.glfwGetKey(h, GLFW.GLFW_KEY_LEFT) == GLFW.GLFW_PRESS) lookYawDelta -= turnStep;
+                if (GLFW.glfwGetKey(h, GLFW.GLFW_KEY_RIGHT) == GLFW.GLFW_PRESS) lookYawDelta += turnStep;
+                if (GLFW.glfwGetKey(h, GLFW.GLFW_KEY_UP) == GLFW.GLFW_PRESS) lookPitchDelta = Math.max(-89.0f, lookPitchDelta - turnStep * 0.7f);
+                if (GLFW.glfwGetKey(h, GLFW.GLFW_KEY_DOWN) == GLFW.GLFW_PRESS) lookPitchDelta = Math.min(89.0f, lookPitchDelta + turnStep * 0.7f);
+            }
+            player.setYaw(lockedYaw + lookYawDelta);
+            player.setPitch(MathHelper.clamp(lockedPitch + lookPitchDelta, -90.0f, 90.0f));
+        }
+    }
+
+    public static class FreeCam extends Module {
+        public final IntSetting speed = new IntSetting("Speed", 50, 10, 200, 10);
+        public final IntSetting verticalSpeed = new IntSetting("V-Speed", 40, 10, 150, 10);
+        private Vec3d anchorPos;
+
+        public FreeCam() {
+            super("FreeCam", "FreeCam", "Free movement camera with speed controls", Category.RENDER);
+            addSetting(speed);
+            addSetting(verticalSpeed);
+        }
+
+        @Override
+        public void onEnable() {
+            if (mc.player != null) {
+                anchorPos = mc.player.getPos();
+                mc.player.setVelocity(Vec3d.ZERO);
+            }
+        }
+
+        @Override
+        public void onDisable() {
+            anchorPos = null;
+            if (mc.player != null) {
+                mc.player.setVelocity(Vec3d.ZERO);
+            }
+        }
+
+        @Override
+        public void onTick() {
+            ClientPlayerEntity player = mc.player;
+            if (player == null || mc.options == null) return;
+            if (anchorPos == null) {
+                anchorPos = player.getPos();
+            }
+
+            double hSpd = speed.value / 100.0;
+            double vSpd = verticalSpeed.value / 100.0;
+
+            float forward = 0.0f;
+            float strafe = 0.0f;
+            if (mc.options.forwardKey.isPressed()) forward += 1.0f;
+            if (mc.options.backKey.isPressed()) forward -= 1.0f;
+            if (mc.options.leftKey.isPressed()) strafe += 1.0f;
+            if (mc.options.rightKey.isPressed()) strafe -= 1.0f;
+
+            double yawRad = Math.toRadians(player.getYaw());
+            double sin = Math.sin(yawRad);
+            double cos = Math.cos(yawRad);
+
+            double vx = (-sin * forward + cos * strafe) * hSpd;
+            double vz = (cos * forward + sin * strafe) * hSpd;
+            double vy = 0.0;
+            if (mc.options.jumpKey.isPressed()) vy = vSpd;
+            else if (mc.options.sneakKey.isPressed()) vy = -vSpd;
+
+            player.setVelocity(vx, vy, vz);
+            player.fallDistance = 0.0f;
+        }
+    }
+
     public static class BoatFly extends Module {
-        public final IntSetting speedPercent = new IntSetting("سرعة الصعود %", 45, 15, 85, 5);
-        public final IntSetting moveBoost = new IntSetting("زيادة الحركة %", 120, 100, 180, 10);
+        public final IntSetting speedPercent = new IntSetting("Ascend %", 45, 15, 85, 5);
+        public final IntSetting moveBoost = new IntSetting("Boost %", 120, 100, 180, 10);
 
         public BoatFly() {
-            super("طيران القارب", "BoatFly", "طير وتحكم بالارتفاع وأنت راكب قارب", Category.MISC);
+            super("BoatFly", "BoatFly", "Vertical and speed control in boats", Category.MISC);
             addSetting(speedPercent);
             addSetting(moveBoost);
         }
@@ -1370,7 +1448,7 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class Sprint extends Module {
-        public Sprint() { super("سباق تلقائي", "Sprint", "يركض لحاله أول ما تمشي لقدام", Category.MISC); }
+        public Sprint() { super("Sprint", "Sprint", "Automatically sprints when moving forward", Category.MISC); }
 
         @Override
         public void onTick() {
@@ -1383,7 +1461,7 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class AutoWalk extends Module {
-        public AutoWalk() { super("مشي لحاله", "AutoWalk", "يمشي لقدام لحاله بدون ما تضغط W", Category.MISC); }
+        public AutoWalk() { super("AutoWalk", "AutoWalk", "Automatically holds forward movement", Category.MISC); }
 
         @Override
         public void onTick() {
@@ -1397,12 +1475,12 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class AutoMine extends Module {
-        public final IntSetting reach = new IntSetting("المدى", 4, 3, 5, 1);
-        public final BoolSetting includeBelow = new BoolSetting("كسر تحتك", false);
+        public final IntSetting reach = new IntSetting("Reach", 4, 3, 5, 1);
+        public final BoolSetting includeBelow = new BoolSetting("Below", false);
         private BlockPos currentTarget;
 
         public AutoMine() {
-            super("تكسير تلقائي", "AutoMine", "يكسر البلوكات قدامك وحولك باستمرار بدون توقف", Category.MISC);
+            super("AutoMine", "AutoMine", "Continuously mines blocks in reach", Category.MISC);
             addSetting(reach);
             addSetting(includeBelow);
         }
@@ -1508,7 +1586,7 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class ElytraGlide extends Module {
-        public ElytraGlide() { super("تحكم الإليترا", "ElytraGlide", "تحكم أسهل بالارتفاع والهبوط مع الإليترا", Category.MISC); }
+        public ElytraGlide() { super("ElytraGlide", "ElytraGlide", "Easier pitch control while gliding", Category.MISC); }
 
         @Override
         public void onTick() {
@@ -1525,7 +1603,7 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class Step extends Module {
-        public Step() { super("صعود سلس", "Step", "ينقز لحاله لما تصدم بلوك وأنت ماشي", Category.MISC); }
+        public Step() { super("Step", "Step", "Jumps automatically against blocks", Category.MISC); }
 
         @Override
         public void onTick() {
@@ -1537,7 +1615,7 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class SafeWalk extends Module {
-        public SafeWalk() { super("مشي آمن", "SafeWalk", "ينزل شيفت لحاله عند الحواف عشان ما تطيح", Category.MISC); }
+        public SafeWalk() { super("SafeWalk", "SafeWalk", "Sneaks near ledges to prevent falling", Category.MISC); }
 
         @Override
         public void onTick() {
@@ -1554,7 +1632,7 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class AutoJump extends Module {
-        public AutoJump() { super("نط تلقائي", "AutoJump", "ينط لحاله وأنت تتحرك على الأرض", Category.MISC); }
+        public AutoJump() { super("AutoJump", "AutoJump", "Automatically jumps while moving", Category.MISC); }
 
         @Override
         public void onTick() {
@@ -1566,7 +1644,7 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class NoSlowdown extends Module {
-        public NoSlowdown() { super("عدم تباطؤ", "NoSlowdown", "يحافظ على السبرنت وأنت ماشي لقدام", Category.MISC); }
+        public NoSlowdown() { super("NoSlowdown", "NoSlowdown", "Keeps sprinting while moving forward", Category.MISC); }
 
         @Override
         public void onTick() {
@@ -1578,7 +1656,7 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class AirJump extends Module {
-        public AirJump() { super("نط في الهواء", "AirJump", "تقدر تنط مرة ثانية في الهواء بضغط زر النط", Category.MISC); }
+        public AirJump() { super("AirJump", "AirJump", "Allows jumping again mid-air", Category.MISC); }
 
         @Override
         public void onTick() {
@@ -1590,7 +1668,7 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class FastFall extends Module {
-        public FastFall() { super("نزول سريع", "FastFall", "ينزلك أسرع لما تطيح", Category.MISC); }
+        public FastFall() { super("FastFall", "FastFall", "Accelerates downward fall speed", Category.MISC); }
 
         @Override
         public void onTick() {
@@ -1603,12 +1681,12 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class TriggerBot extends Module {
-        public final IntSetting rangeTenths = new IntSetting("المدى x0.1", 36, 20, 50, 1);
-        public final BoolSetting hostilesOnly = new BoolSetting("وحوش بس", false);
-        public final BoolSetting smoothAim = new BoolSetting("تصويب ناعم", true);
+        public final IntSetting rangeTenths = new IntSetting("Range x0.1", 36, 20, 50, 1);
+        public final BoolSetting hostilesOnly = new BoolSetting("Hostiles Only", false);
+        public final BoolSetting smoothAim = new BoolSetting("Smooth Aim", true);
 
         public TriggerBot() {
-            super("ضرب تلقائي", "TriggerBot", "يضرب الهدف اللي قدامك أو في مداك أول ما يجهز الضرب", Category.COMBAT);
+            super("TriggerBot", "TriggerBot", "Attacks target when cooldown is ready", Category.COMBAT);
             addSetting(rangeTenths);
             addSetting(hostilesOnly);
             addSetting(smoothAim);
@@ -1656,10 +1734,10 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class AutoTotem extends Module {
-        public final IntSetting delayTicks = new IntSetting("تأخير التكات", 1, 0, 6, 1);
+        public final IntSetting delayTicks = new IntSetting("Delay Ticks", 1, 0, 6, 1);
 
         public AutoTotem() {
-            super("توتم تلقائي", "AutoTotem", "يحط التوتم في اليد الثانية لحاله من الشنطة", Category.COMBAT);
+            super("AutoTotem", "AutoTotem", "Equips totem of undying into offhand", Category.COMBAT);
             addSetting(delayTicks);
         }
 
@@ -1684,7 +1762,7 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class AutoArmor extends Module {
-        public AutoArmor() { super("لبس الدروع", "AutoArmor", "يلبسك الدروع الموجودة في الشنطة لحاله", Category.COMBAT); }
+        public AutoArmor() { super("AutoArmor", "AutoArmor", "Equips available armor pieces", Category.COMBAT); }
 
         @Override
         public void onTick() {
@@ -1713,11 +1791,11 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class AutoEat extends Module {
-        public final IntSetting foodThreshold = new IntSetting("حد الجوع", 14, 4, 18, 2);
+        public final IntSetting foodThreshold = new IntSetting("Food Level", 14, 4, 18, 2);
         private boolean eatingByAutoEat;
 
         public AutoEat() {
-            super("أكل تلقائي", "AutoEat", "يأكل لحاله إذا نزل الجوع عن الحد اللي تحدده", Category.DONUT);
+            super("AutoEat", "AutoEat", "Eats automatically when hunger is low", Category.DONUT);
             addSetting(foodThreshold);
         }
 
@@ -1758,22 +1836,30 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class FastPlace extends Module {
-        public FastPlace() { super("بناء سريع", "FastPlace", "يسرّع الاستخدام بالزر اليمين", Category.MISC); }
+        public FastPlace() { super("FastPlace", "FastPlace", "Reduces item use cooldown", Category.MISC); }
 
         @Override
         public void onTick() {
             ClientPlayerEntity player = mc.player;
-            if (player != null && mc.options != null && mc.options.useKey.isPressed() && mc.currentScreen == null) {
-                player.fallDistance = Math.min(player.fallDistance, 2.0f);
+            if (player == null || mc.options == null || !mc.options.useKey.isPressed() || mc.currentScreen != null) return;
+            try {
+                for (Field f : MinecraftClient.class.getDeclaredFields()) {
+                    if (f.getType() == int.class && f.getName().toLowerCase().contains("cooldown")) {
+                        f.setAccessible(true);
+                        int cur = f.getInt(mc);
+                        if (cur > 1) f.setInt(mc, 1);
+                    }
+                }
+            } catch (Throwable ignored) {
             }
         }
     }
 
     public static class AutoClicker extends Module {
-        public final IntSetting delayTicks = new IntSetting("سرعة الضرب", 8, 4, 20, 1);
+        public final IntSetting delayTicks = new IntSetting("Delay Ticks", 8, 4, 20, 1);
 
         public AutoClicker() {
-            super("كليكر تلقائي", "AutoClicker", "يضرب باليد وأنت ضاغط زر الهجوم", Category.COMBAT);
+            super("AutoClicker", "AutoClicker", "Triggers attacks while holding attack key", Category.COMBAT);
             addSetting(delayTicks);
         }
 
@@ -1782,16 +1868,22 @@ public class DarkClient implements ClientModInitializer {
             ClientPlayerEntity player = mc.player;
             if (player == null || mc.options == null || mc.currentScreen != null) return;
             if (mc.options.attackKey.isPressed() && globalTick % Math.max(1, delayTicks.value) == 0) {
-                player.swingHand(Hand.MAIN_HAND);
+                try {
+                    Method doAttack = MinecraftClient.class.getDeclaredMethod("doAttack");
+                    doAttack.setAccessible(true);
+                    doAttack.invoke(mc);
+                } catch (Throwable ignored) {
+                    player.swingHand(Hand.MAIN_HAND);
+                }
             }
         }
     }
 
     public static class AimAssist extends Module {
-        public final IntSetting range = new IntSetting("المدى", 5, 3, 8, 1);
+        public final IntSetting range = new IntSetting("Range", 5, 3, 8, 1);
 
         public AimAssist() {
-            super("مساعدة التصويب", "AimAssist", "يلف نظرك شوي لأقرب لاعب قريب منك", Category.COMBAT);
+            super("AimAssist", "AimAssist", "Gently turns toward nearby players", Category.COMBAT);
             addSetting(range);
         }
 
@@ -1821,7 +1913,7 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class CritJump extends Module {
-        public CritJump() { super("نط كريت", "CritJump", "ينط وأنت موجه على هدف عشان يجي كريت", Category.COMBAT); }
+        public CritJump() { super("CritJump", "CritJump", "Jumps when aiming at a living target", Category.COMBAT); }
 
         @Override
         public void onTick() {
@@ -1833,7 +1925,7 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class ShieldGuard extends Module {
-        public ShieldGuard() { super("درع تلقائي", "ShieldGuard", "يرفع الدرع لحاله إذا قرب منك لاعب أو وحش", Category.COMBAT); }
+        public ShieldGuard() { super("ShieldGuard", "ShieldGuard", "Raises shield when threats are close", Category.COMBAT); }
 
         @Override
         public void onTick() {
@@ -1857,7 +1949,7 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class AutoBow extends Module {
-        public AutoBow() { super("قوس تلقائي", "AutoBow", "يطلع القوس من الشريط وأنت ضاغط زر الاستخدام", Category.COMBAT); }
+        public AutoBow() { super("AutoBow", "AutoBow", "Selects bow from hotbar when using item", Category.COMBAT); }
 
         @Override
         public void onTick() {
@@ -1874,10 +1966,10 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class AutoLog extends Module {
-        public final IntSetting minHealth = new IntSetting("أقل صحة", 6, 2, 14, 1);
+        public final IntSetting minHealth = new IntSetting("Min Health", 6, 2, 14, 1);
 
         public AutoLog() {
-            super("خروج تلقائي", "AutoLog", "يطلعك من السيرفر إذا نزلت صحتك عن الرقم اللي تحدده", Category.DONUT);
+            super("AutoLog", "AutoLog", "Disconnects when health drops below threshold", Category.DONUT);
             addSetting(minHealth);
         }
 
@@ -1893,7 +1985,7 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class AntiTrap extends Module {
-        public AntiTrap() { super("فك الحصار", "AntiTrap", "يساعدك تطلع وينقزك إذا انحشرت أو صدمت", Category.DONUT); }
+        public AntiTrap() { super("AntiTrap", "AntiTrap", "Resets fall distance and jumps on collision", Category.DONUT); }
 
         @Override
         public void onTick() {
@@ -1905,11 +1997,11 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class NameProtect extends Module {
-        public NameProtect() { super("إخفاء الاسم", "NameProtect", "يخفي اسمك في الـ HUD", Category.CLIENT); }
+        public NameProtect() { super("NameProtect", "NameProtect", "Hides username on HUD", Category.CLIENT); }
     }
 
     public static class AntiAfk extends Module {
-        public AntiAfk() { super("منع الخمول", "AntiAfk", "يلف نظرك وينط خفيف عشان ما يطردك السيرفر", Category.DONUT); }
+        public AntiAfk() { super("AntiAfk", "AntiAfk", "Periodic slight turn and jump to avoid AFK kick", Category.DONUT); }
 
         @Override
         public void onTick() {
@@ -1922,7 +2014,7 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class AutoRespawn extends Module {
-        public AutoRespawn() { super("رسوب تلقائي", "AutoRespawn", "يرسبنك لحالك أول ما تموت", Category.DONUT); }
+        public AutoRespawn() { super("AutoRespawn", "AutoRespawn", "Respawns automatically on death", Category.DONUT); }
 
         @Override
         public void onTick() {
@@ -1934,7 +2026,7 @@ public class DarkClient implements ClientModInitializer {
     }
 
     public static class PanicDisconnect extends Module {
-        public PanicDisconnect() { super("فصل فوري", "PanicDC", "يفصلك من السيرفر فوراً أول ما تشغله", Category.DONUT); }
+        public PanicDisconnect() { super("PanicDC", "PanicDC", "Immediately disconnects from server", Category.DONUT); }
 
         @Override
         public void onEnable() {
@@ -1953,6 +2045,7 @@ public class DarkClient implements ClientModInitializer {
         public final Category category;
         public final List<Setting> settings = new ArrayList<>();
         public boolean enabled;
+        public boolean expanded;
         public int keybind = GLFW.GLFW_KEY_UNKNOWN;
 
         protected Module(String name, String codeName, String description, Category category) {
